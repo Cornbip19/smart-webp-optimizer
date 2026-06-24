@@ -3,7 +3,7 @@
  * Plugin Name: Smart WebP Optimizer
  * Plugin URI: https://github.com/Cornbip19/smart-webp-optimizer
  * Description: Converts Media Library images to WebP, targets small file sizes, replaces page URLs safely, and fills missing alt text.
- * Version: 1.1.0
+ * Version: 1.1.1
  * Author: Cornbip19
  * Author URI: https://github.com/Cornbip19
  * License: GPL-2.0-or-later
@@ -20,14 +20,19 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-require_once plugin_dir_path( __FILE__ ) . 'includes/class-swo-github-updater.php';
+// Load the optional GitHub updater. A missing file must never block the core plugin.
+$swo_updater_file = plugin_dir_path( __FILE__ ) . 'includes/class-swo-github-updater.php';
+if ( is_readable( $swo_updater_file ) ) {
+	require_once $swo_updater_file;
+}
+unset( $swo_updater_file );
 
 if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 	/**
 	 * Main plugin controller.
 	 */
 	final class SWO_Smart_WebP_Optimizer {
-		const VERSION              = '1.1.0';
+		const VERSION              = '1.1.1';
 		const OPTION_SETTINGS      = 'swo_settings';
 		const OPTION_QUEUE         = 'swo_queue';
 		const OPTION_LOG           = 'swo_log';
@@ -2070,10 +2075,13 @@ SWO_Smart_WebP_Optimizer::instance();
  * Deliver plugin updates from the GitHub repository.
  *
  * Define SWO_GITHUB_TOKEN in wp-config.php only if the repository is private.
+ * Guarded so the plugin still works if the optional updater file is absent.
  */
-new SWO_GitHub_Updater(
-	__FILE__,
-	'Cornbip19',
-	'smart-webp-optimizer',
-	defined( 'SWO_GITHUB_TOKEN' ) ? SWO_GITHUB_TOKEN : ''
-);
+if ( class_exists( 'SWO_GitHub_Updater' ) ) {
+	new SWO_GitHub_Updater(
+		__FILE__,
+		'Cornbip19',
+		'smart-webp-optimizer',
+		defined( 'SWO_GITHUB_TOKEN' ) ? SWO_GITHUB_TOKEN : ''
+	);
+}
