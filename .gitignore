@@ -1,0 +1,11 @@
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+*.log
+*.swp
+.idea/
+.vscode/
+
+# Dependencies / build (not used today, ignored for safety)
+node_modules/
+vendor/
