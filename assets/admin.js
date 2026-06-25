@@ -1,12 +1,14 @@
 (function () {
 	'use strict';
 
-	if (!window.SmartWebpOptimizer) {
+	var data = window.SWOData;
+
+	if (!data || !data.restUrl) {
 		return;
 	}
 
-	var root = SmartWebpOptimizer.restUrl.replace(/\/$/, '');
-	var nonce = SmartWebpOptimizer.nonce;
+	var root = data.restUrl.replace(/\/$/, '');
+	var nonce = data.nonce;
 
 	var state = {
 		busy: false,
@@ -252,6 +254,12 @@
 			if (item.saved_kb > 0) {
 				detail += (detail ? ' • ' : '') + 'saved ' + formatKb(item.saved_kb);
 			}
+			if (item.width && item.height) {
+				detail += (detail ? ' • ' : '') + number(item.width) + '×' + number(item.height) + ' px';
+			}
+			if (item.lossless) {
+				detail += (detail ? ' • ' : '') + 'lossless';
+			}
 			if (item.files) {
 				detail += (detail ? ' • ' : '') + number(item.files) + ' file' + (item.files === 1 ? '' : 's');
 			}
@@ -412,13 +420,29 @@
 		setIndeterminate(true, 'Rolling back…');
 		setMessage('Rolling back optimized images…');
 
+		var failedTotal = 0;
+		var lastError = '';
+
+		function finish() {
+			if (failedTotal > 0) {
+				setMessage(failedTotal + ' image(s) could not be rolled back' + (lastError ? ': ' + lastError : '.'), true);
+			} else {
+				setMessage('Rollback complete.');
+			}
+		}
+
 		function next() {
 			return request('/rollback', 'POST', { batch_size: 3 }).then(function (data) {
 				renderStatus(data);
+				if (data.failed && data.failed.length) {
+					failedTotal += data.failed.length;
+					lastError = data.last_error || lastError;
+				}
 				var optimized = data.counts && data.counts.optimized ? Number(data.counts.optimized) : 0;
 				var rolledBack = data.rolled_back && data.rolled_back.length ? data.rolled_back.length : 0;
+				// Stop when nothing remains, or when a batch made no progress (only failures left).
 				if (optimized <= 0 || rolledBack <= 0) {
-					setMessage('Rollback complete.');
+					finish();
 					return;
 				}
 				return next();
@@ -453,7 +477,14 @@
 		});
 	}
 
-	refreshStatus().catch(function (error) {
-		setMessage(error.message, true);
-	});
+	if (data.webpSupported === false) {
+		[els.scan, els.process].forEach(function (button) {
+			if (button) { button.disabled = true; }
+		});
+		setMessage((data.strings && data.strings.webpUnsupported) || 'WebP is not supported on this server.', true);
+	} else {
+		refreshStatus().catch(function (error) {
+			setMessage(error.message, true);
+		});
+	}
 }());

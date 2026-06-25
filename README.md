@@ -1,17 +1,33 @@
 # Smart WebP Optimizer
 
-A WordPress plugin that **compresses and converts** Media Library images to WebP, targeting a small file size without sacrificing quality — then keeps your pages pointed at the optimized files and fills in missing alt text.
+A WordPress plugin that **compresses and converts** Media Library images to WebP, targeting a small file size without sacrificing quality or breaking your layout — then keeps your pages pointed at the optimized files and fills in missing alt text.
 
-It does not just convert to WebP; it searches both **dimensions and quality** to hit a real size budget.
+It does not just convert to WebP; it searches both **quality** and (optionally) **dimensions** to hit a real size budget, while keeping the high-resolution images your theme and page builder depend on.
 
 ## How compression works
 
-Each image (and each registered sub-size) is driven toward a two-tier size budget:
+Each image (and each registered sub-size) is driven toward a two-tier size budget, **highest visual quality first**:
 
-1. **Target (default 75 KB)** — the image is compressed, and resized if needed, to land under this size while keeping WebP quality at or above the floor.
-2. **Maximum (default 200 KB)** — used only when the target can't be met without dropping below the minimum quality. The image keeps the largest dimensions that fit under this ceiling.
+1. **Lossless first (PNG graphics)** — for PNG sources (screenshots, logos, line art), the plugin tries true lossless WebP. If the lossless file fits your budget it is used as-is, with zero quality loss. (Requires Imagick with WebP, or PHP 8.1+ GD.)
+2. **Target (default 75 KB)** — otherwise the image is compressed with high-quality lossy WebP to land under this size while keeping quality at or above the floor.
+3. **Maximum (default 200 KB)** — used only when the target can't be met without dropping below the minimum quality.
+4. **Best effort** — when even the maximum can't be reached, the smallest valid WebP is kept (and clearly flagged in the results).
+
+### Your layout is safe by default
+
+**Resizing is off by default.** The plugin changes *format and quality*, never your image dimensions, so featured images, hero/full-width sections, galleries, and page-builder layouts keep their full resolution. If you opt in to resizing (Settings → *Allow resizing large images*), it will **never** shrink an image below your configured minimum dimension — there is no destructive "collapse to a thumbnail" behaviour.
 
 Originals are always preserved, so every change is reversible from the **Rollback** action.
+
+### Page builders & serialized content
+
+The "Replace page and post image URLs" option rewrites image URLs in standard post content (Classic and Block editor). Because original files are always kept, builder-stored content (e.g. Elementor, Beaver Builder) keeps rendering its images normally. Posts that contain PHP-serialized data are intentionally **skipped** during URL replacement to avoid corrupting them — the optimizer logs when this happens.
+
+## Requirements & compatibility
+
+- WordPress 6.0+, PHP 7.4+
+- An image editor with WebP support (Imagick or GD). The admin screen warns you up front if WebP isn't available.
+- All CSS, JS, options, meta keys, REST routes and hooks are namespaced (`swo` / `SWO_`) and admin assets load only on the optimizer screen, so the plugin stays out of the way of themes, builders, and other plugins.
 
 ## Admin
 
@@ -27,16 +43,16 @@ This plugin updates itself from this repository's **GitHub Releases** — no wor
 
 ### Shipping a new version
 
-1. Bump the `Version:` header in `smart-webp-optimizer.php`.
+1. Bump the `Version:` header **and** the `VERSION` constant in `smart-webp-optimizer.php` (keep them in sync).
 2. Commit and push to `main`.
 3. Tag the release and push the tag:
    ```bash
-   git tag v1.1.1
-   git push origin v1.1.1
+   git tag v1.2.0
+   git push origin v1.2.0
    ```
-4. The included GitHub Action (`.github/workflows/release.yml`) creates a Release for that tag automatically. Within the update cache window (~6 hours, or immediately via **Dashboard → Updates → Check again**), connected sites are offered the update.
+4. The included GitHub Action (`.github/workflows/release.yml`) builds a clean plugin zip (excluding `.github/`, dev files via `.distignore`) and attaches it to a new Release for that tag. The built-in updater prefers that asset, so production installs never receive CI/dev files. Within the update cache window (~6 hours, or immediately via **Dashboard → Updates → Check again**), connected sites are offered the update.
 
-The version in the header and the release tag must match (a leading `v` is optional, e.g. `v1.1.1` or `1.1.1`).
+The version in the header and the release tag must match (a leading `v` is optional, e.g. `v1.2.0` or `1.2.0`).
 
 ### Private repositories
 
@@ -46,11 +62,24 @@ If you make this repo private, define a token in `wp-config.php` so sites can au
 define( 'SWO_GITHUB_TOKEN', 'ghp_your_token_with_repo_scope' );
 ```
 
-## Requirements
+Private release assets are downloaded through the GitHub API asset endpoint with the token; the token is scoped to GitHub's API/codeload hosts only and is never sent to the storage redirect target.
 
-- WordPress 6.0+
-- PHP 7.4+
-- An image editor with WebP support (Imagick or GD)
+## Changelog
+
+### 1.2.0
+- **Fixed the layout breakage on live sites.** Resizing is now **off by default**: the optimizer changes format/quality only and preserves your registered full/large image dimensions, so themes, page builders, and galleries keep their high-resolution images.
+- Removed the destructive "shrink below the minimum dimension toward 200 px" fallback. When resizing is enabled, images are never reduced below your configured minimum dimension.
+- **Lossless WebP** for PNG graphics when it fits the size budget (Imagick or PHP 8.1+ GD), with automatic high-quality lossy fallback.
+- URL replacement now **skips posts containing serialized data** to prevent corruption, and logs when it does.
+- Admin now warns up front when the server lacks WebP support, surfaces final dimensions / lossless state per image, and reports partial rollback failures.
+- Updater: correct authenticated download path for private-repo release assets; release workflow ships a clean plugin zip via `.distignore`.
+- Robustness: multisite-aware activation (and new-site seeding), `uninstall.php` cleanup, text-domain loading, single grouped status-count query, primed meta cache during scans, and a temp-dir writability fallback.
+
+### 1.1.1
+- Load the GitHub updater defensively so a missing file never blocks activation.
+
+### 1.1.0
+- Real two-tier compression, redesigned admin UI, and GitHub-based updates.
 
 ## License
 

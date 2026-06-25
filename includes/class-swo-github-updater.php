@@ -219,7 +219,18 @@ if ( ! class_exists( 'SWO_GitHub_Updater' ) ) {
 		private function package_url( $release ) {
 			if ( ! empty( $release->assets ) && is_array( $release->assets ) ) {
 				foreach ( $release->assets as $asset ) {
-					if ( ! empty( $asset->browser_download_url ) && '.zip' === strtolower( substr( $asset->name, -4 ) ) ) {
+					if ( empty( $asset->name ) || '.zip' !== strtolower( substr( $asset->name, -4 ) ) ) {
+						continue;
+					}
+
+					// Private repositories must download the asset through the API endpoint with an
+					// "Accept: application/octet-stream" header (added in authorize_download());
+					// the public browser_download_url 302-redirects to storage that rejects the token.
+					if ( '' !== $this->token && ! empty( $asset->url ) ) {
+						return $asset->url;
+					}
+
+					if ( ! empty( $asset->browser_download_url ) ) {
 						return $asset->browser_download_url;
 					}
 				}
@@ -393,11 +404,30 @@ if ( ! class_exists( 'SWO_GitHub_Updater' ) ) {
 		 * @return array
 		 */
 		public function authorize_download( $args, $url ) {
-			if ( false !== strpos( $url, 'github.com' ) || false !== strpos( $url, 'githubusercontent.com' ) ) {
-				if ( ! isset( $args['headers'] ) || ! is_array( $args['headers'] ) ) {
-					$args['headers'] = array();
-				}
-				$args['headers']['Authorization'] = 'Bearer ' . $this->token;
+			if ( '' === $this->token ) {
+				return $args;
+			}
+
+			$host = wp_parse_url( $url, PHP_URL_HOST );
+
+			// Authenticate only to GitHub's own hosts: the API (release lookups + asset
+			// downloads), github.com (source-archive fallback), and codeload (where both
+			// redirect to). The token must NEVER be attached to the storage redirect target
+			// (objects.githubusercontent.com / S3), which rejects an Authorization header.
+			if ( ! in_array( $host, array( 'api.github.com', 'github.com', 'codeload.github.com' ), true ) ) {
+				return $args;
+			}
+
+			if ( ! isset( $args['headers'] ) || ! is_array( $args['headers'] ) ) {
+				$args['headers'] = array();
+			}
+
+			$args['headers']['Authorization'] = 'Bearer ' . $this->token;
+
+			// Downloading a release asset through the API requires octet-stream to receive the
+			// binary rather than the asset's JSON metadata.
+			if ( 'api.github.com' === $host && false !== strpos( $url, '/releases/assets/' ) ) {
+				$args['headers']['Accept'] = 'application/octet-stream';
 			}
 
 			return $args;

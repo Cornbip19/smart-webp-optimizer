@@ -2,8 +2,8 @@
 /**
  * Plugin Name: Smart WebP Optimizer
  * Plugin URI: https://github.com/Cornbip19/smart-webp-optimizer
- * Description: Converts Media Library images to WebP, targets small file sizes, replaces page URLs safely, and fills missing alt text.
- * Version: 1.1.1
+ * Description: Converts Media Library images to WebP, targets small file sizes without changing image dimensions by default, replaces page URLs safely, and fills missing alt text.
+ * Version: 1.2.0
  * Author: Cornbip19
  * Author URI: https://github.com/Cornbip19
  * License: GPL-2.0-or-later
@@ -32,7 +32,8 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 	 * Main plugin controller.
 	 */
 	final class SWO_Smart_WebP_Optimizer {
-		const VERSION              = '1.1.1';
+		// Keep in sync with the "Version" header above when shipping a release.
+		const VERSION              = '1.2.0';
 		const OPTION_SETTINGS      = 'swo_settings';
 		const OPTION_QUEUE         = 'swo_queue';
 		const OPTION_LOG           = 'swo_log';
@@ -85,7 +86,34 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		 *
 		 * @return void
 		 */
-		public static function activate() {
+		public static function activate( $network_wide = false ) {
+			if ( is_multisite() && $network_wide ) {
+				$site_ids = get_sites(
+					array(
+						'fields'                 => 'ids',
+						'number'                 => 0,
+						'update_site_meta_cache' => false,
+					)
+				);
+
+				foreach ( $site_ids as $site_id ) {
+					switch_to_blog( (int) $site_id );
+					self::seed_options();
+					restore_current_blog();
+				}
+
+				return;
+			}
+
+			self::seed_options();
+		}
+
+		/**
+		 * Seed default options for the current site if they are missing.
+		 *
+		 * @return void
+		 */
+		private static function seed_options() {
 			if ( false === get_option( self::OPTION_SETTINGS, false ) ) {
 				add_option( self::OPTION_SETTINGS, self::default_settings(), '', false );
 			}
@@ -104,17 +132,41 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		}
 
 		/**
+		 * Seed options for a newly created site when the plugin is network-active.
+		 *
+		 * @param int|WP_Site $site New site ID or object.
+		 * @return void
+		 */
+		public static function on_new_site( $site ) {
+			if ( ! function_exists( 'is_plugin_active_for_network' ) ) {
+				require_once ABSPATH . 'wp-admin/includes/plugin.php';
+			}
+
+			if ( ! is_plugin_active_for_network( plugin_basename( __FILE__ ) ) ) {
+				return;
+			}
+
+			$site_id = is_object( $site ) ? (int) $site->blog_id : (int) $site;
+			switch_to_blog( $site_id );
+			self::seed_options();
+			restore_current_blog();
+		}
+
+		/**
 		 * Register WordPress hooks.
 		 *
 		 * @return void
 		 */
 		public function register_hooks() {
+			load_plugin_textdomain( 'smart-webp-optimizer', false, dirname( plugin_basename( __FILE__ ) ) . '/languages' );
+
 			add_action( 'admin_menu', array( $this, 'register_admin_page' ) );
 			add_action( 'admin_init', array( $this, 'register_settings' ) );
 			add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_admin_assets' ) );
 			add_action( 'rest_api_init', array( $this, 'register_rest_routes' ) );
 			add_filter( 'wp_generate_attachment_metadata', array( $this, 'maybe_optimize_upload' ), 20, 3 );
 			add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), array( $this, 'plugin_action_links' ) );
+			add_action( 'wp_initialize_site', array( __CLASS__, 'on_new_site' ), 100 );
 		}
 
 		/**
@@ -127,8 +179,12 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				'target_kb'                => 75,
 				'max_kb'                   => 200,
 				'min_quality'              => 72,
-				'allow_downscale'          => true,
-				'min_dimension'            => 640,
+				'prefer_lossless'          => true,
+				// Off by default: resizing the registered full/large images is the
+				// number-one cause of broken theme/builder layouts after install.
+				// When enabled it never shrinks below "min_dimension".
+				'allow_downscale'          => false,
+				'min_dimension'            => 1024,
 				'max_dimension'            => 2560,
 				'auto_optimize_uploads'    => true,
 				'reoptimize_from_original' => true,
@@ -150,7 +206,8 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			$settings['target_kb']                = max( 1, absint( $settings['target_kb'] ) );
 			$settings['max_kb']                   = max( $settings['target_kb'], absint( $settings['max_kb'] ) );
 			$settings['min_quality']              = min( 100, max( 1, absint( $settings['min_quality'] ) ) );
-			$settings['allow_downscale']          = (bool) $settings['allow_downscale'];
+			$settings['prefer_lossless']          = ! empty( $settings['prefer_lossless'] );
+			$settings['allow_downscale']          = ! empty( $settings['allow_downscale'] );
 			$settings['min_dimension']            = max( self::ABS_MIN_DIMENSION, absint( $settings['min_dimension'] ) );
 			$settings['max_dimension']            = max( $settings['min_dimension'], absint( $settings['max_dimension'] ) );
 			$settings['auto_optimize_uploads']    = (bool) $settings['auto_optimize_uploads'];
@@ -179,6 +236,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				'target_kb'                => $target_kb,
 				'max_kb'                   => min( 4096, max( $target_kb, absint( $input['max_kb'] ?? $defaults['max_kb'] ) ) ),
 				'min_quality'              => min( 100, max( 1, absint( $input['min_quality'] ?? $defaults['min_quality'] ) ) ),
+				'prefer_lossless'          => ! empty( $input['prefer_lossless'] ),
 				'allow_downscale'          => ! empty( $input['allow_downscale'] ),
 				'min_dimension'            => $min_dimension,
 				'max_dimension'            => min( 8192, max( $min_dimension, absint( $input['max_dimension'] ?? $defaults['max_dimension'] ) ) ),
@@ -265,10 +323,15 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 
 			wp_localize_script(
 				'swo-admin',
-				'SmartWebpOptimizer',
+				'SWOData',
 				array(
-					'restUrl' => esc_url_raw( rest_url( self::REST_NAMESPACE ) ),
-					'nonce'   => wp_create_nonce( 'wp_rest' ),
+					'restUrl'           => esc_url_raw( rest_url( self::REST_NAMESPACE ) ),
+					'nonce'             => wp_create_nonce( 'wp_rest' ),
+					'webpSupported'     => $this->webp_supported(),
+					'losslessSupported' => $this->lossless_supported(),
+					'strings'           => array(
+						'webpUnsupported' => __( 'This server’s image library cannot create WebP files. Ask your host to enable WebP support in Imagick or GD, or the optimizer will be unable to convert images.', 'smart-webp-optimizer' ),
+					),
 				)
 			);
 		}
@@ -297,6 +360,17 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 					</div>
 					<span class="swo-status-pill" id="swo-paused-state"><?php esc_html_e( 'Loading…', 'smart-webp-optimizer' ); ?></span>
 				</header>
+
+				<?php if ( ! $this->webp_supported() ) : ?>
+					<div class="swo-notice swo-notice-error" role="alert">
+						<strong><?php esc_html_e( 'WebP support not detected.', 'smart-webp-optimizer' ); ?></strong>
+						<?php esc_html_e( 'This server’s image library (Imagick or GD) cannot create WebP files, so the optimizer cannot convert images. Please ask your host to enable WebP support.', 'smart-webp-optimizer' ); ?>
+					</div>
+				<?php elseif ( ! $this->lossless_supported() ) : ?>
+					<div class="swo-notice swo-notice-warning" role="status">
+						<?php esc_html_e( 'Lossless WebP is not available on this server. PNG graphics will use high-quality lossy compression instead. Conversion still works normally.', 'smart-webp-optimizer' ); ?>
+					</div>
+				<?php endif; ?>
 
 				<nav class="swo-tabs" role="tablist" aria-label="<?php esc_attr_e( 'Optimizer sections', 'smart-webp-optimizer' ); ?>">
 					<button type="button" class="swo-tab is-active" id="swo-tab-dashboard" data-tab="dashboard" role="tab" aria-selected="true" aria-controls="swo-panel-dashboard"><?php esc_html_e( 'Dashboard', 'smart-webp-optimizer' ); ?></button>
@@ -371,7 +445,9 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 
 							<div class="swo-card">
 								<h3><?php esc_html_e( 'Quality &amp; resizing', 'smart-webp-optimizer' ); ?></h3>
-								<p class="swo-card-hint"><?php esc_html_e( 'Quality is never pushed below the floor; resizing is what lets large photos reach the target.', 'smart-webp-optimizer' ); ?></p>
+								<p class="swo-card-hint"><?php esc_html_e( 'Quality is never pushed below the floor. Resizing is off by default so your themes and page builders keep their full-resolution images.', 'smart-webp-optimizer' ); ?></p>
+
+								<label class="swo-toggle"><input name="<?php echo $opt; ?>[prefer_lossless]" type="checkbox" value="1" <?php checked( $settings['prefer_lossless'] ); ?> /><span><?php esc_html_e( 'Prefer lossless WebP for PNG graphics when it fits the size budget (perfect quality)', 'smart-webp-optimizer' ); ?></span></label>
 
 								<div class="swo-field">
 									<label for="swo-min-quality"><?php esc_html_e( 'Minimum quality', 'smart-webp-optimizer' ); ?></label>
@@ -379,7 +455,8 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 									<p class="description"><?php esc_html_e( 'WebP quality is never reduced below this value.', 'smart-webp-optimizer' ); ?></p>
 								</div>
 
-								<label class="swo-toggle"><input name="<?php echo $opt; ?>[allow_downscale]" type="checkbox" value="1" <?php checked( $settings['allow_downscale'] ); ?> /><span><?php esc_html_e( 'Resize large images when needed to meet the target size', 'smart-webp-optimizer' ); ?></span></label>
+								<label class="swo-toggle"><input name="<?php echo $opt; ?>[allow_downscale]" type="checkbox" value="1" <?php checked( $settings['allow_downscale'] ); ?> /><span><?php esc_html_e( 'Allow resizing large images to meet the target size (never below the minimum dimension below)', 'smart-webp-optimizer' ); ?></span></label>
+								<p class="description"><?php esc_html_e( 'Leave this off to guarantee image dimensions never change — recommended for sites with page builders or carefully sized layouts.', 'smart-webp-optimizer' ); ?></p>
 
 								<div class="swo-field-inline">
 									<div class="swo-field">
@@ -626,9 +703,12 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		 */
 		private function processed_item( $attachment_id, $result ) {
 			$converted = isset( $result['converted'] ) && is_array( $result['converted'] ) ? $result['converted'] : array();
-			$saved     = 0;
-			$orig_full = 0;
-			$new_full  = 0;
+			$saved      = 0;
+			$orig_full  = 0;
+			$new_full   = 0;
+			$full_w     = 0;
+			$full_h     = 0;
+			$lossless   = false;
 
 			foreach ( $converted as $variant ) {
 				$saved += max( 0, (int) $variant['source_size'] - (int) $variant['target_size'] );
@@ -636,6 +716,9 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				if ( 'full' === $variant['name'] ) {
 					$orig_full = (int) $variant['source_size'];
 					$new_full  = (int) $variant['target_size'];
+					$full_w    = (int) ( $variant['width'] ?? 0 );
+					$full_h    = (int) ( $variant['height'] ?? 0 );
+					$lossless  = ! empty( $variant['lossless'] );
 				}
 			}
 
@@ -651,6 +734,9 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				'files'     => count( $converted ),
 				'orig_kb'   => $orig_full ? round( $orig_full / 1024, 1 ) : 0,
 				'new_kb'    => $new_full ? round( $new_full / 1024, 1 ) : 0,
+				'width'     => $full_w,
+				'height'    => $full_h,
+				'lossless'  => $lossless,
 				'saved_kb'  => round( $saved / 1024, 1 ),
 				'saved'     => $saved,
 			);
@@ -698,6 +784,8 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			$attachment_id = absint( $request->get_param( 'attachment_id' ) );
 			$batch_size    = min( self::MAX_BATCH_SIZE, max( 1, absint( $request->get_param( 'batch_size' ) ) ) );
 			$rolled_back   = array();
+			$failed        = array();
+			$last_error    = '';
 
 			if ( $attachment_id ) {
 				$result = $this->rollback_attachment( $attachment_id );
@@ -713,9 +801,14 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				foreach ( $ids as $id ) {
 					$result = $this->rollback_attachment( $id );
 
-					if ( ! is_wp_error( $result ) ) {
-						$rolled_back[] = $id;
+					if ( is_wp_error( $result ) ) {
+						$failed[]   = $id;
+						$last_error = $result->get_error_message();
+						$this->add_log( sprintf( 'Rollback failed for attachment %d: %s', $id, $last_error ), 'error' );
+						continue;
 					}
+
+					$rolled_back[] = $id;
 				}
 			}
 
@@ -728,6 +821,8 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 					$this->get_status_payload(),
 					array(
 						'rolled_back' => $rolled_back,
+						'failed'      => $failed,
+						'last_error'  => $last_error,
 					)
 				)
 			);
@@ -830,6 +925,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				'target'      => 0,
 				'within_max'  => 0,
 				'best_effort' => 0,
+				'lossless'    => 0,
 				'max_size'    => 0,
 			);
 
@@ -880,6 +976,10 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				$summary[ $tier ]    = isset( $summary[ $tier ] ) ? $summary[ $tier ] + 1 : 1;
 				$summary['max_size'] = max( $summary['max_size'], $conversion['target_size'] );
 
+				if ( ! empty( $conversion['lossless'] ) ) {
+					$summary['lossless'] = isset( $summary['lossless'] ) ? $summary['lossless'] + 1 : 1;
+				}
+
 				$converted[] = array(
 					'name'        => $variant['name'],
 					'source_file' => wp_basename( $variant['path'] ),
@@ -887,6 +987,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 					'source_size' => $conversion['source_size'],
 					'target_size' => $conversion['target_size'],
 					'quality'     => $conversion['quality'],
+					'lossless'    => ! empty( $conversion['lossless'] ),
 					'width'       => $conversion['width'],
 					'height'      => $conversion['height'],
 					'tier'        => $tier,
@@ -947,15 +1048,22 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 
 			$all_target  = ( 0 === $summary['within_max'] + $summary['best_effort'] );
 			$largest_kb  = round( $summary['max_size'] / 1024, 1 );
+			$dims        = ( isset( $new_metadata['width'], $new_metadata['height'] ) && $new_metadata['width'] && $new_metadata['height'] )
+				? sprintf( ' Full image %d×%d px.', (int) $new_metadata['width'], (int) $new_metadata['height'] )
+				: '';
+			$lossless_note = ! empty( $summary['lossless'] ) ? sprintf( ' %d lossless.', (int) $summary['lossless'] ) : '';
 			$message     = sprintf(
-				'Converted %d file(s). Largest %s KB. Under %d KB target: %d, within %d KB allowance: %d, best effort: %d.',
+				/* translators: 1: file count, 2: largest KB, 3: target KB, 4: target count, 5: max KB, 6: within-max count, 7: best-effort count, 8: dimensions note, 9: lossless note */
+				__( 'Converted %1$d file(s). Largest %2$s KB. Under %3$d KB target: %4$d, within %5$d KB allowance: %6$d, best effort: %7$d.%8$s%9$s', 'smart-webp-optimizer' ),
 				count( $converted ),
 				$largest_kb,
 				$settings['target_kb'],
 				$summary['target'],
 				$settings['max_kb'],
 				$summary['within_max'],
-				$summary['best_effort']
+				$summary['best_effort'],
+				$dims,
+				$lossless_note
 			);
 
 			$result = array(
@@ -1061,12 +1169,16 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		/**
 		 * Convert one file to WebP, searching dimension and quality to meet the size budget.
 		 *
-		 * Search order:
-		 *   1. target  - largest dimension that fits the target size at quality >= floor.
-		 *   2. within_max - keep the largest possible dimension at quality >= floor, using the
-		 *      up-to-maximum allowance when the target cannot be met without losing quality.
-		 *   3. within_max (forced) - shrink below the dimension floor only to honor the hard ceiling.
-		 *   4. best_effort - the smallest WebP we could produce when even the ceiling is unreachable.
+		 * Search order (highest visual quality first):
+		 *   A. lossless WebP that already fits the target size (zero quality loss; PNG sources only).
+		 *   B. lossy WebP at the largest allowed dimension that fits the target at quality >= floor.
+		 *   C. lossless WebP that fits the up-to-maximum allowance (still zero quality loss).
+		 *   D. lossy WebP at the largest allowed dimension that fits the maximum allowance.
+		 *   E. best_effort - the smallest valid WebP when even the ceiling is unreachable.
+		 *
+		 * Dimensions are NEVER reduced below the configured "min_dimension", and never reduced at
+		 * all unless "allow_downscale" is enabled. This keeps the registered full/large images that
+		 * themes and page builders depend on at a usable resolution.
 		 *
 		 * @param string $source_path   Source file path.
 		 * @param array  $settings      Plugin settings.
@@ -1102,44 +1214,92 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			$qualities    = $this->quality_steps( $q_start, $q_floor );
 
 			$allow_downscale = ! empty( $settings['allow_downscale'] );
-			$max_dimension   = absint( $settings['max_dimension'] );
 
-			if ( $dimension_cap > 0 ) {
-				$max_dimension = min( $max_dimension, absint( $dimension_cap ) );
+			if ( $allow_downscale ) {
+				// Resizing is opt-in. Cap at the configured maximum, never shrink below the
+				// configured minimum, and never upscale. This is the only path that can change
+				// stored dimensions, and it can never collapse an image (the old sub-floor
+				// "shrink to 200px" behaviour that broke layouts has been removed).
+				$max_dimension = absint( $settings['max_dimension'] );
+
+				if ( $dimension_cap > 0 ) {
+					$max_dimension = min( $max_dimension, absint( $dimension_cap ) );
+				}
+
+				$start_long = min( $native_long, max( 1, $max_dimension ) );
+				$dim_floor  = max( self::ABS_MIN_DIMENSION, min( absint( $settings['min_dimension'] ), $start_long ) );
+			} else {
+				// Resizing disabled (default): keep the native dimensions exactly, so themes and
+				// page builders always retain their full-resolution images. Quality/format change only.
+				$start_long = $native_long;
+				$dim_floor  = $native_long;
 			}
 
-			// The "largest stored dimension" ceiling applies even when resize-to-target is off
-			// (it only ever shrinks, never upscales). When resizing is off we keep a single rung at the cap.
-			$start_long = min( $native_long, max( 1, $max_dimension ) );
-			$dim_floor  = $allow_downscale ? max( 1, min( absint( $settings['min_dimension'] ), $start_long ) ) : $start_long;
-			$ladder     = $this->dimension_ladder( $start_long, $dim_floor );
+			$ladder = $this->dimension_ladder( $start_long, $dim_floor );
 
 			$floor_sizes = array();
 			$smallest    = null;
 			$choice      = null;
 			$tier        = '';
 
-			// Phase 1: largest dimension that meets the target at an acceptable quality.
-			foreach ( $ladder as $long_edge ) {
-				$rung = $this->evaluate_rung( $source_path, $long_edge, $native_long, $qualities, $target_bytes, $smallest );
+			// Phase 0: lossless WebP at the largest allowed dimension. Only attempted for PNG
+			// sources (lossless WebP shines on graphics/screenshots/line-art and is pointless on
+			// already-lossy JPEGs), and only when the server can encode lossless WebP.
+			$lossless = null;
+			$lossless_temp = '';
 
-				if ( is_wp_error( $rung ) ) {
-					continue;
-				}
+			if ( ! empty( $settings['prefer_lossless'] ) && 'image/png' === $filetype['type'] && $this->lossless_supported() ) {
+				$tmp    = $this->temp_webp_path();
+				$probed = $this->encode_lossless_to_file( $source_path, $start_long, $native_long, $tmp );
 
-				$floor_sizes[ $long_edge ] = $rung['floor_size'];
-
-				if ( $rung['meets'] ) {
-					$choice = $rung['best'];
-					$tier   = 'target';
-					break;
+				if ( ! is_wp_error( $probed ) && (int) $probed['filesize'] > 0 ) {
+					$lossless_temp = $probed['path'];
+					$lossless      = array(
+						'size'     => (int) $probed['filesize'],
+						'width'    => (int) $probed['width'],
+						'height'   => (int) $probed['height'],
+						'long'     => max( (int) $probed['width'], (int) $probed['height'] ),
+						'quality'  => 100,
+						'lossless' => true,
+					);
 				}
 			}
 
-			// Phase 2: keep quality and use the up-to-maximum allowance at the largest dimension.
+			// A: lossless already meets the target size.
+			if ( $lossless && $lossless['size'] <= $target_bytes ) {
+				$choice = $lossless;
+				$tier   = 'target';
+			}
+
+			// B: lossy at the largest dimension that meets the target at acceptable quality.
 			if ( ! $choice ) {
 				foreach ( $ladder as $long_edge ) {
-					if ( ! isset( $floor_sizes[ $long_edge ] ) || $floor_sizes[ $long_edge ] > $max_bytes ) {
+					$rung = $this->evaluate_rung( $source_path, $long_edge, $native_long, $qualities, $target_bytes, $smallest );
+
+					if ( is_wp_error( $rung ) ) {
+						continue;
+					}
+
+					$floor_sizes[ $long_edge ] = $rung['floor_size'];
+
+					if ( $rung['meets'] ) {
+						$choice = $rung['best'];
+						$tier   = 'target';
+						break;
+					}
+				}
+			}
+
+			// C: lossless within the up-to-maximum allowance (preferred over degrading quality).
+			if ( ! $choice && $lossless && $lossless['size'] <= $max_bytes ) {
+				$choice = $lossless;
+				$tier   = 'within_max';
+			}
+
+			// D: lossy at the largest dimension within the up-to-maximum allowance.
+			if ( ! $choice ) {
+				foreach ( $ladder as $long_edge ) {
+					if ( isset( $floor_sizes[ $long_edge ] ) && $floor_sizes[ $long_edge ] > $max_bytes ) {
 						continue;
 					}
 
@@ -1155,48 +1315,79 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				}
 			}
 
-			// Phase 3: shrink below the dimension floor only to respect the hard ceiling.
-			if ( ! $choice && $allow_downscale ) {
-				$long_edge = $dim_floor;
-
-				while ( $long_edge > self::ABS_MIN_DIMENSION ) {
-					$long_edge = max( self::ABS_MIN_DIMENSION, (int) floor( $long_edge * self::DIMENSION_RATIO ) );
-					$rung      = $this->evaluate_rung( $source_path, $long_edge, $native_long, $qualities, $max_bytes, $smallest );
-
-					if ( ! is_wp_error( $rung ) && $rung['floor_size'] <= $max_bytes ) {
-						$choice = $rung['best'];
-						$tier   = 'within_max';
-						break;
-					}
-
-					if ( $long_edge <= self::ABS_MIN_DIMENSION ) {
-						break;
-					}
-				}
-			}
-
-			// Phase 4: best effort - the smallest WebP we managed to produce.
+			// E: best effort - the smallest valid WebP we managed to produce (lossy or lossless).
 			if ( ! $choice ) {
-				if ( ! $smallest ) {
+				$candidates = array();
+
+				if ( $smallest ) {
+					$candidates[] = $smallest;
+				}
+
+				if ( $lossless ) {
+					$candidates[] = $lossless;
+				}
+
+				if ( empty( $candidates ) ) {
+					if ( $lossless_temp ) {
+						wp_delete_file( $lossless_temp );
+					}
 					return new WP_Error( 'swo_conversion_failed', 'The image editor could not create a WebP file.' );
 				}
 
-				$choice = $smallest;
+				usort( $candidates, static function ( $a, $b ) {
+					return (int) $a['size'] - (int) $b['size'];
+				} );
+
+				$choice = $candidates[0];
 				$tier   = 'best_effort';
 			}
 
-			// Render the winning combination to its final destination, reusing one decode.
+			// Render the winning combination to its final destination.
 			$target_path = $this->webp_target_path( $source_path );
-			$editor      = $this->prepare_editor( $source_path, $choice['long'], $native_long );
 
-			if ( is_wp_error( $editor ) ) {
-				return $editor;
-			}
+			if ( ! empty( $choice['lossless'] ) && $lossless_temp && file_exists( $lossless_temp ) ) {
+				// Promote the already-encoded lossless temp file rather than re-encoding it.
+				if ( ! @copy( $lossless_temp, $target_path ) ) { // phpcs:ignore WordPress.PHP.NoSilentErrors.Discouraged
+					wp_delete_file( $lossless_temp );
+					return new WP_Error( 'swo_lossless_move_failed', 'Could not write the lossless WebP file.' );
+				}
 
-			$final = $this->encode_to( $editor, $choice['quality'], $target_path );
+				wp_delete_file( $lossless_temp );
+				$lossless_temp = '';
 
-			if ( is_wp_error( $final ) ) {
-				return $final;
+				clearstatcache( true, $target_path );
+				$final = array(
+					'path'     => $target_path,
+					'filesize' => file_exists( $target_path ) ? (int) filesize( $target_path ) : 0,
+					'width'    => (int) $choice['width'],
+					'height'   => (int) $choice['height'],
+				);
+
+				if ( ! $this->is_valid_webp( $target_path ) ) {
+					wp_delete_file( $target_path );
+					return new WP_Error( 'swo_invalid_webp', 'The lossless encoder produced an invalid WebP file.' );
+				}
+			} else {
+				if ( $lossless_temp ) {
+					wp_delete_file( $lossless_temp );
+					$lossless_temp = '';
+				}
+
+				// This branch always produces a lossy encode, so the result is never lossless
+				// even if a lossless candidate was chosen but its temp file went missing.
+				$choice['lossless'] = false;
+
+				$editor = $this->prepare_editor( $source_path, $choice['long'], $native_long );
+
+				if ( is_wp_error( $editor ) ) {
+					return $editor;
+				}
+
+				$final = $this->encode_to( $editor, $choice['quality'], $target_path );
+
+				if ( is_wp_error( $final ) ) {
+					return $final;
+				}
 			}
 
 			$final_path  = isset( $final['path'] ) ? $final['path'] : $target_path;
@@ -1212,10 +1403,202 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				'source_size' => $source_size,
 				'target_size' => $target_size,
 				'quality'     => (int) $choice['quality'],
+				'lossless'    => ! empty( $choice['lossless'] ),
 				'width'       => (int) $final['width'],
 				'height'      => (int) $final['height'],
 				'tier'        => $tier,
 				'target_met'  => ( 'target' === $tier ),
+			);
+		}
+
+		/**
+		 * Whether the current server can encode lossless WebP (Imagick or GD).
+		 *
+		 * @return bool
+		 */
+		private function lossless_supported() {
+			static $supported = null;
+
+			if ( null !== $supported ) {
+				return $supported;
+			}
+
+			$supported = false;
+
+			if ( class_exists( 'Imagick' ) ) {
+				try {
+					$formats = Imagick::queryFormats( 'WEBP' );
+
+					if ( ! empty( $formats ) ) {
+						$supported = true;
+					}
+				} catch ( Exception $e ) {
+					$supported = false;
+				}
+			}
+
+			if ( ! $supported && function_exists( 'imagewebp' ) && defined( 'IMG_WEBP_LOSSLESS' ) ) {
+				$supported = true;
+			}
+
+			return $supported;
+		}
+
+		/**
+		 * Encode a source image to a lossless WebP file, optionally downscaling the long edge.
+		 *
+		 * Bypasses WP_Image_Editor (which only exposes lossy set_quality()) and writes lossless
+		 * WebP directly via Imagick or GD. Any failure returns WP_Error so the caller falls back
+		 * to the lossy quality ladder.
+		 *
+		 * @param string $source_path Source file path.
+		 * @param int    $long_edge   Target long edge (downscale only).
+		 * @param int    $native_long Native long edge of the source.
+		 * @param string $destination Destination file path.
+		 * @return array|WP_Error Result with 'path', 'filesize', 'width', 'height'.
+		 */
+		private function encode_lossless_to_file( $source_path, $long_edge, $native_long, $destination ) {
+			if ( class_exists( 'Imagick' ) ) {
+				$result = $this->lossless_via_imagick( $source_path, $long_edge, $native_long, $destination );
+
+				if ( ! is_wp_error( $result ) ) {
+					return $result;
+				}
+			}
+
+			if ( function_exists( 'imagewebp' ) && defined( 'IMG_WEBP_LOSSLESS' ) ) {
+				return $this->lossless_via_gd( $source_path, $long_edge, $native_long, $destination );
+			}
+
+			return new WP_Error( 'swo_no_lossless', 'Lossless WebP encoding is not available on this server.' );
+		}
+
+		/**
+		 * Lossless WebP encode using Imagick.
+		 *
+		 * @param string $source_path Source file path.
+		 * @param int    $long_edge   Target long edge.
+		 * @param int    $native_long Native long edge.
+		 * @param string $destination Destination path.
+		 * @return array|WP_Error
+		 */
+		private function lossless_via_imagick( $source_path, $long_edge, $native_long, $destination ) {
+			try {
+				$image = new Imagick();
+				$image->readImage( $source_path );
+
+				if ( method_exists( $image, 'getNumberImages' ) && $image->getNumberImages() > 1 ) {
+					// Static output only; never touch animated frames here.
+					$image->clear();
+					$image->destroy();
+					return new WP_Error( 'swo_lossless_multiframe', 'Multi-frame image cannot be losslessly converted safely.' );
+				}
+
+				$width  = $image->getImageWidth();
+				$height = $image->getImageHeight();
+
+				if ( $long_edge > 0 && $long_edge < $native_long && $width && $height ) {
+					$scale  = $long_edge / max( $width, $height );
+					$new_w  = max( 1, (int) round( $width * $scale ) );
+					$new_h  = max( 1, (int) round( $height * $scale ) );
+					$image->resizeImage( $new_w, $new_h, Imagick::FILTER_LANCZOS, 1 );
+					$width  = $new_w;
+					$height = $new_h;
+				}
+
+				$image->setImageFormat( 'webp' );
+				$image->setOption( 'webp:lossless', 'true' );
+				$image->setOption( 'webp:method', '6' );
+				$written = $image->writeImage( $destination );
+
+				$width  = $image->getImageWidth();
+				$height = $image->getImageHeight();
+				$image->clear();
+				$image->destroy();
+
+				if ( ! $written || ! file_exists( $destination ) ) {
+					return new WP_Error( 'swo_lossless_imagick_failed', 'Imagick could not write the lossless WebP.' );
+				}
+			} catch ( Exception $e ) {
+				return new WP_Error( 'swo_lossless_imagick_exception', $e->getMessage() );
+			}
+
+			clearstatcache( true, $destination );
+
+			return array(
+				'path'     => $destination,
+				'filesize' => (int) filesize( $destination ),
+				'width'    => (int) $width,
+				'height'   => (int) $height,
+			);
+		}
+
+		/**
+		 * Lossless WebP encode using GD (PHP 8.1+ for IMG_WEBP_LOSSLESS).
+		 *
+		 * @param string $source_path Source file path.
+		 * @param int    $long_edge   Target long edge.
+		 * @param int    $native_long Native long edge.
+		 * @param string $destination Destination path.
+		 * @return array|WP_Error
+		 */
+		private function lossless_via_gd( $source_path, $long_edge, $native_long, $destination ) {
+			$type = @getimagesize( $source_path ); // phpcs:ignore WordPress.PHP.NoSilentErrors.Discouraged
+
+			if ( ! is_array( $type ) || empty( $type['mime'] ) ) {
+				return new WP_Error( 'swo_lossless_gd_unreadable', 'GD could not read the source image.' );
+			}
+
+			if ( 'image/png' === $type['mime'] && function_exists( 'imagecreatefrompng' ) ) {
+				$image = @imagecreatefrompng( $source_path ); // phpcs:ignore WordPress.PHP.NoSilentErrors.Discouraged
+			} elseif ( 'image/jpeg' === $type['mime'] && function_exists( 'imagecreatefromjpeg' ) ) {
+				$image = @imagecreatefromjpeg( $source_path ); // phpcs:ignore WordPress.PHP.NoSilentErrors.Discouraged
+			} else {
+				return new WP_Error( 'swo_lossless_gd_unsupported', 'GD cannot decode this image type.' );
+			}
+
+			if ( ! $image ) {
+				return new WP_Error( 'swo_lossless_gd_decode', 'GD could not decode the source image.' );
+			}
+
+			imagealphablending( $image, false );
+			imagesavealpha( $image, true );
+
+			$width  = imagesx( $image );
+			$height = imagesy( $image );
+
+			if ( $long_edge > 0 && $long_edge < $native_long && $width && $height ) {
+				$scale = $long_edge / max( $width, $height );
+				$new_w = max( 1, (int) round( $width * $scale ) );
+				$new_h = max( 1, (int) round( $height * $scale ) );
+				$dest  = imagecreatetruecolor( $new_w, $new_h );
+
+				imagealphablending( $dest, false );
+				imagesavealpha( $dest, true );
+				$transparent = imagecolorallocatealpha( $dest, 0, 0, 0, 127 );
+				imagefilledrectangle( $dest, 0, 0, $new_w, $new_h, $transparent );
+				imagecopyresampled( $dest, $image, 0, 0, 0, 0, $new_w, $new_h, $width, $height );
+				imagedestroy( $image );
+
+				$image  = $dest;
+				$width  = $new_w;
+				$height = $new_h;
+			}
+
+			$written = imagewebp( $image, $destination, IMG_WEBP_LOSSLESS );
+			imagedestroy( $image );
+
+			if ( ! $written || ! file_exists( $destination ) ) {
+				return new WP_Error( 'swo_lossless_gd_failed', 'GD could not write the lossless WebP.' );
+			}
+
+			clearstatcache( true, $destination );
+
+			return array(
+				'path'     => $destination,
+				'filesize' => (int) filesize( $destination ),
+				'width'    => (int) $width,
+				'height'   => (int) $height,
 			);
 		}
 
@@ -1439,10 +1822,23 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		/**
 		 * Build a unique temporary WebP path for probing.
 		 *
+		 * Prefers the system temp dir, but falls back to the uploads directory when the temp dir
+		 * is not writable (some locked-down hosts), so probing never silently fails.
+		 *
 		 * @return string
 		 */
 		private function temp_webp_path() {
-			return wp_normalize_path( trailingslashit( get_temp_dir() ) . uniqid( 'swo-probe-', true ) . '.webp' );
+			$dir = get_temp_dir();
+
+			if ( ! wp_is_writable( $dir ) ) {
+				$uploads = wp_upload_dir();
+
+				if ( empty( $uploads['error'] ) && ! empty( $uploads['basedir'] ) && wp_is_writable( $uploads['basedir'] ) ) {
+					$dir = $uploads['basedir'];
+				}
+			}
+
+			return wp_normalize_path( trailingslashit( $dir ) . uniqid( 'swo-probe-', true ) . '.webp' );
 		}
 
 		/**
@@ -1640,20 +2036,30 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				$sql .= ' AND (' . implode( ' OR ', $like_clauses ) . ')';
 			}
 
-			$rows         = $wpdb->get_results( $wpdb->prepare( $sql, $args ) );
-			$updated      = array();
-			$replacements = 0;
+			$rows               = $wpdb->get_results( $wpdb->prepare( $sql, $args ) );
+			$updated            = array();
+			$replacements       = 0;
+			$skipped_serialized = 0;
 
 			foreach ( $rows as $row ) {
+				// A naive str_replace that changes a URL's byte length corrupts any PHP-serialized
+				// blob embedded in the content (the s:NN: length prefix would no longer match).
+				// Originals are always kept, so leaving such posts untouched is safe - the old URL
+				// still resolves - and far better than silently breaking a serialized widget/section.
+				if ( $this->content_has_serialized( $row->post_content ) ) {
+					++$skipped_serialized;
+					continue;
+				}
+
 				$new_content = $row->post_content;
 
 				foreach ( $url_map as $old_url => $new_url ) {
-					$count       = 0;
-					$new_content = str_replace( $old_url, $new_url, $new_content, $count );
+					$count         = 0;
+					$new_content   = str_replace( $old_url, $new_url, $new_content, $count );
 					$replacements += $count;
 
-					$count       = 0;
-					$new_content = str_replace( $this->json_escape_url( $old_url ), $this->json_escape_url( $new_url ), $new_content, $count );
+					$count         = 0;
+					$new_content   = str_replace( $this->json_escape_url( $old_url ), $this->json_escape_url( $new_url ), $new_content, $count );
 					$replacements += $count;
 				}
 
@@ -1668,10 +2074,39 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				}
 			}
 
+			if ( $skipped_serialized > 0 ) {
+				$this->add_log(
+					sprintf(
+						/* translators: %d: number of posts skipped */
+						_n( 'Skipped URL replacement in %d post containing serialized data (left untouched to avoid corruption).', 'Skipped URL replacement in %d posts containing serialized data (left untouched to avoid corruption).', $skipped_serialized, 'smart-webp-optimizer' ),
+						$skipped_serialized
+					),
+					'warning'
+				);
+			}
+
 			return array(
-				'updated_posts' => array_values( array_unique( $updated ) ),
-				'replacements'  => $replacements,
+				'updated_posts'      => array_values( array_unique( $updated ) ),
+				'replacements'       => $replacements,
+				'skipped_serialized' => $skipped_serialized,
 			);
+		}
+
+		/**
+		 * Detect PHP-serialized data inside a content string.
+		 *
+		 * We only need to recognise length-prefixed structures (strings/arrays/objects) because
+		 * those are the parts a byte-length-changing str_replace would corrupt.
+		 *
+		 * @param string $content Content to inspect.
+		 * @return bool
+		 */
+		private function content_has_serialized( $content ) {
+			if ( ! is_string( $content ) || '' === $content ) {
+				return false;
+			}
+
+			return (bool) preg_match( '/(?:^|[;{])(?:s:\d+:"|a:\d+:\{|O:\d+:")/', $content );
 		}
 
 		/**
@@ -1852,11 +2287,16 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				)
 			);
 
-			$ids = array();
+			$ids        = array();
+			$post_ids   = array_map( 'absint', (array) $query->posts );
 
-			foreach ( $query->posts as $attachment_id ) {
-				$attachment_id = absint( $attachment_id );
-				$status        = (string) get_post_meta( $attachment_id, self::META_STATUS, true );
+			// Prime the meta cache in one query so the status lookups below are not N+1.
+			if ( $post_ids ) {
+				update_meta_cache( 'post', $post_ids );
+			}
+
+			foreach ( $post_ids as $attachment_id ) {
+				$status = (string) get_post_meta( $attachment_id, self::META_STATUS, true );
 
 				if ( ! $force && in_array( $status, array( 'optimized', 'queued', 'processing' ), true ) ) {
 					continue;
@@ -1875,46 +2315,73 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		 */
 		private function get_status_payload() {
 			return array(
-				'time'            => current_time( 'mysql' ),
-				'paused'          => (bool) get_option( self::OPTION_PAUSED, false ),
-				'queue_count'     => count( $this->get_queue() ),
-				'supported_total' => $this->count_supported_attachments(),
-				'counts'          => array(
-					'queued'      => $this->count_by_status( 'queued' ),
-					'processing'  => $this->count_by_status( 'processing' ),
-					'optimized'   => $this->count_by_status( 'optimized' ),
-					'skipped'     => $this->count_by_status( 'skipped' ),
-					'error'       => $this->count_by_status( 'error' ),
-					'rolled_back' => $this->count_by_status( 'rolled_back' ),
-				),
-				'logs'            => $this->get_logs(),
+				'time'              => current_time( 'mysql' ),
+				'paused'            => (bool) get_option( self::OPTION_PAUSED, false ),
+				'queue_count'       => count( $this->get_queue() ),
+				'supported_total'   => $this->count_supported_attachments(),
+				'webp_supported'    => $this->webp_supported(),
+				'lossless_supported' => $this->lossless_supported(),
+				'counts'            => $this->status_counts(),
+				'logs'              => $this->get_logs(),
 			);
 		}
 
 		/**
-		 * Count attachments by plugin status.
+		 * Count attachments grouped by plugin status in a single query.
 		 *
-		 * @param string $status Status value.
-		 * @return int
+		 * @return array Map of status => count for every tracked status.
 		 */
-		private function count_by_status( $status ) {
-			$query = new WP_Query(
-				array(
-					'post_type'      => 'attachment',
-					'post_status'    => 'inherit',
-					'posts_per_page' => 1,
-					'fields'         => 'ids',
-					'no_found_rows'  => false,
-					'meta_query'     => array(
-						array(
-							'key'   => self::META_STATUS,
-							'value' => sanitize_key( $status ),
-						),
-					),
+		private function status_counts() {
+			global $wpdb;
+
+			$counts = array(
+				'queued'      => 0,
+				'processing'  => 0,
+				'optimized'   => 0,
+				'skipped'     => 0,
+				'error'       => 0,
+				'rolled_back' => 0,
+			);
+
+			$rows = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT meta_value AS status, COUNT(*) AS total FROM {$wpdb->postmeta} WHERE meta_key = %s GROUP BY meta_value",
+					self::META_STATUS
 				)
 			);
 
-			return absint( $query->found_posts );
+			if ( is_array( $rows ) ) {
+				foreach ( $rows as $row ) {
+					$status = (string) $row->status;
+
+					if ( isset( $counts[ $status ] ) ) {
+						$counts[ $status ] = (int) $row->total;
+					}
+				}
+			}
+
+			return $counts;
+		}
+
+		/**
+		 * Whether this server's image editor can write WebP at all.
+		 *
+		 * @return bool
+		 */
+		private function webp_supported() {
+			static $supported = null;
+
+			if ( null !== $supported ) {
+				return $supported;
+			}
+
+			if ( ! function_exists( 'wp_image_editor_supports' ) ) {
+				require_once ABSPATH . 'wp-admin/includes/image.php';
+			}
+
+			$supported = (bool) wp_image_editor_supports( array( 'mime_type' => 'image/webp' ) );
+
+			return $supported;
 		}
 
 		/**

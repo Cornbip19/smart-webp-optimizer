@@ -1,0 +1,16 @@
+# Files and folders excluded from the distributable plugin zip built by the
+# release workflow. Keeps development/CI artifacts out of production installs.
+.git
+.github
+.gitignore
+.distignore
+build
+node_modules
+vendor
+tests
+*.log
+*.zip
+.DS_Store
+Thumbs.db
+.idea
+.vscode
