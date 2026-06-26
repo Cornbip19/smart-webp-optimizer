@@ -13,6 +13,10 @@ Each image (and each registered sub-size) is driven toward a two-tier size budge
 3. **Maximum (default 200 KB)** — used only when the target can't be met without dropping below the minimum quality.
 4. **Best effort** — when even the maximum can't be reached, the smallest valid WebP is kept (and clearly flagged in the results).
 
+### Already-used images are served as WebP automatically
+
+Converting a Media Library image renames its file (`image.jpg` → `image-swo.webp`), so URLs hard-coded into existing pages, widgets, and **page builders** would otherwise keep loading the original. With **Serve WebP on the front end** (on by default), the plugin rewrites those image URLs to their WebP versions in the rendered page output — across the Block editor, Classic editor, and every page builder — so you never have to re-insert images page by page. It's applied at output only (the database isn't touched), so it's instant and fully reversible: a rollback stops serving WebP for that image. Optionally, **Also rewrite image URLs permanently in content** bakes the change into post/page content for the standard editors.
+
 ### Your layout is safe by default
 
 **Resizing is off by default.** The plugin changes *format and quality*, never your image dimensions, so featured images, hero/full-width sections, galleries, and page-builder layouts keep their full resolution. If you opt in to resizing (Settings → *Allow resizing large images*), it will **never** shrink an image below your configured minimum dimension — there is no destructive "collapse to a thumbnail" behaviour.
@@ -65,6 +69,11 @@ define( 'SWO_GITHUB_TOKEN', 'ghp_your_token_with_repo_scope' );
 Private release assets are downloaded through the GitHub API asset endpoint with the token; the token is scoped to GitHub's API/codeload hosts only and is never sent to the storage redirect target.
 
 ## Changelog
+
+### 1.3.0
+- **Serve WebP on the front end automatically.** Image URLs already used in pages, widgets, and page builders (Elementor, Divi, Beaver, etc.) are rewritten to their WebP versions at output time — no need to re-insert images page by page. Works across all editors/builders because it operates on the rendered HTML, touches no database rows, and is reversible (rollback stops serving WebP). On/by default; an optional setting still rewrites the database permanently for the standard editors.
+- A one-time migration builds the delivery map from images converted before this version, so existing conversions benefit immediately after updating.
+- Scheme-aware matching (http/https) so SSL-migrated sites are covered. Map entries are removed on rollback and on attachment deletion.
 
 ### 1.2.0
 - **Fixed the layout breakage on live sites.** Resizing is now **off by default**: the optimizer changes format/quality only and preserves your registered full/large image dimensions, so themes, page builders, and galleries keep their high-resolution images.

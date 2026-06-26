@@ -2,8 +2,8 @@
 /**
  * Plugin Name: Smart WebP Optimizer
  * Plugin URI: https://github.com/Cornbip19/smart-webp-optimizer
- * Description: Converts Media Library images to WebP, targets small file sizes without changing image dimensions by default, replaces page URLs safely, and fills missing alt text.
- * Version: 1.2.0
+ * Description: Converts Media Library images to WebP, targets small file sizes without changing image dimensions by default, serves WebP on the front end automatically, and fills missing alt text.
+ * Version: 1.3.0
  * Author: Cornbip19
  * Author URI: https://github.com/Cornbip19
  * License: GPL-2.0-or-later
@@ -33,11 +33,13 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 	 */
 	final class SWO_Smart_WebP_Optimizer {
 		// Keep in sync with the "Version" header above when shipping a release.
-		const VERSION              = '1.2.0';
+		const VERSION              = '1.3.0';
 		const OPTION_SETTINGS      = 'swo_settings';
 		const OPTION_QUEUE         = 'swo_queue';
 		const OPTION_LOG           = 'swo_log';
 		const OPTION_PAUSED        = 'swo_paused';
+		const OPTION_URL_MAP       = 'swo_url_map';
+		const OPTION_MAP_BUILT     = 'swo_url_map_built';
 		const META_STATUS          = '_swo_status';
 		const META_ORIGINAL_DATA   = '_swo_original_data';
 		const META_RESULT          = '_swo_result';
@@ -129,6 +131,10 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			if ( false === get_option( self::OPTION_PAUSED, false ) ) {
 				add_option( self::OPTION_PAUSED, false, '', false );
 			}
+
+			if ( false === get_option( self::OPTION_URL_MAP, false ) ) {
+				add_option( self::OPTION_URL_MAP, array(), '', false );
+			}
 		}
 
 		/**
@@ -162,11 +168,269 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 
 			add_action( 'admin_menu', array( $this, 'register_admin_page' ) );
 			add_action( 'admin_init', array( $this, 'register_settings' ) );
+			add_action( 'admin_init', array( $this, 'maybe_build_url_map' ) );
 			add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_admin_assets' ) );
 			add_action( 'rest_api_init', array( $this, 'register_rest_routes' ) );
 			add_filter( 'wp_generate_attachment_metadata', array( $this, 'maybe_optimize_upload' ), 20, 3 );
 			add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), array( $this, 'plugin_action_links' ) );
 			add_action( 'wp_initialize_site', array( __CLASS__, 'on_new_site' ), 100 );
+
+			// Front-end WebP delivery: rewrite already-used image URLs to their WebP versions at
+			// output time, so pages built with any editor or page builder serve WebP without edits.
+			if ( ! is_admin() ) {
+				add_action( 'template_redirect', array( $this, 'maybe_start_frontend_rewrite' ), 0 );
+			}
+
+			add_action( 'delete_attachment', array( $this, 'on_delete_attachment' ) );
+		}
+
+		/* -------------------------------------------------------------------------
+		 * Front-end WebP delivery
+		 *
+		 * The optimizer renames files (image.jpg -> image-swo.webp), so image URLs
+		 * hard-coded into post content, widgets, or page-builder data keep pointing at
+		 * the original files (which are retained for rollback). Rather than editing
+		 * every page, we rewrite known original URLs to their WebP versions in the
+		 * page output. This covers Gutenberg, Classic, and every page builder because
+		 * it operates on the final rendered HTML, and it is fully reversible (rollback
+		 * removes the mapping and the toggle disables it).
+		 * ---------------------------------------------------------------------- */
+
+		/**
+		 * Start output buffering on front-end page views so image URLs can be rewritten to WebP.
+		 *
+		 * @return void
+		 */
+		public function maybe_start_frontend_rewrite() {
+			if ( ! $this->should_rewrite_frontend() ) {
+				return;
+			}
+
+			if ( empty( $this->get_url_map() ) ) {
+				return;
+			}
+
+			ob_start( array( $this, 'rewrite_frontend_html' ) );
+		}
+
+		/**
+		 * Decide whether the current request should have its image URLs rewritten.
+		 *
+		 * @return bool
+		 */
+		private function should_rewrite_frontend() {
+			if ( is_admin() || is_feed() ) {
+				return false;
+			}
+
+			if ( ( defined( 'DOING_CRON' ) && DOING_CRON ) || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) || ( defined( 'XMLRPC_REQUEST' ) && XMLRPC_REQUEST ) ) {
+				return false;
+			}
+
+			if ( function_exists( 'wp_doing_ajax' ) && wp_doing_ajax() ) {
+				return false;
+			}
+
+			if ( function_exists( 'wp_is_json_request' ) && wp_is_json_request() ) {
+				return false;
+			}
+
+			if ( function_exists( 'is_robots' ) && is_robots() ) {
+				return false;
+			}
+
+			$settings = $this->get_settings();
+
+			return ! empty( $settings['serve_webp_frontend'] );
+		}
+
+		/**
+		 * Rewrite original image URLs to their WebP versions in a block of HTML.
+		 *
+		 * Uses strtr() for a single longest-match-first pass over the page, replacing only the
+		 * exact original URLs we created WebP versions for (no guessing, no false positives).
+		 *
+		 * @param string $html Buffered HTML.
+		 * @return string
+		 */
+		public function rewrite_frontend_html( $html ) {
+			if ( ! is_string( $html ) || '' === $html ) {
+				return $html;
+			}
+
+			$map = $this->get_url_map();
+
+			if ( empty( $map ) ) {
+				return $html;
+			}
+
+			return strtr( $html, $map );
+		}
+
+		/**
+		 * Get the original-URL => WebP-URL map used for front-end rewriting.
+		 *
+		 * @return array
+		 */
+		private function get_url_map() {
+			static $map = null;
+
+			if ( null !== $map ) {
+				return $map;
+			}
+
+			$stored = get_option( self::OPTION_URL_MAP, array() );
+			$stored = is_array( $stored ) ? $stored : array();
+			$map    = array();
+
+			// Match both http:// and https:// in stored content (sites that switched to SSL after
+			// inserting images), always rewriting to the WebP URL in the site's current scheme.
+			foreach ( $stored as $old => $new ) {
+				if ( ! $old || ! $new ) {
+					continue;
+				}
+
+				$map[ $old ] = $new;
+
+				if ( 0 === strpos( $old, 'https://' ) ) {
+					$map[ 'http://' . substr( $old, 8 ) ] = $new;
+				} elseif ( 0 === strpos( $old, 'http://' ) ) {
+					$map[ 'https://' . substr( $old, 7 ) ] = $new;
+				}
+			}
+
+			return $map;
+		}
+
+		/**
+		 * Merge an attachment's original => WebP URL pairs into the global delivery map.
+		 *
+		 * @param array $url_map Map of original URL => WebP URL.
+		 * @return void
+		 */
+		private function add_to_url_map( $url_map ) {
+			if ( empty( $url_map ) || ! is_array( $url_map ) ) {
+				return;
+			}
+
+			$stored  = get_option( self::OPTION_URL_MAP, array() );
+			$stored  = is_array( $stored ) ? $stored : array();
+			$changed = false;
+
+			foreach ( $url_map as $old => $new ) {
+				if ( $old && $new && ( ! isset( $stored[ $old ] ) || $stored[ $old ] !== $new ) ) {
+					$stored[ $old ] = $new;
+					$changed        = true;
+				}
+			}
+
+			if ( $changed ) {
+				update_option( self::OPTION_URL_MAP, $stored, false );
+			}
+		}
+
+		/**
+		 * Remove a set of original URLs from the global delivery map (e.g. on rollback/delete).
+		 *
+		 * @param array $old_urls Original URLs to remove.
+		 * @return void
+		 */
+		private function remove_from_url_map( $old_urls ) {
+			if ( empty( $old_urls ) ) {
+				return;
+			}
+
+			$stored = get_option( self::OPTION_URL_MAP, array() );
+
+			if ( ! is_array( $stored ) || empty( $stored ) ) {
+				return;
+			}
+
+			$changed = false;
+
+			foreach ( (array) $old_urls as $old ) {
+				if ( isset( $stored[ $old ] ) ) {
+					unset( $stored[ $old ] );
+					$changed = true;
+				}
+			}
+
+			if ( $changed ) {
+				update_option( self::OPTION_URL_MAP, $stored, false );
+			}
+		}
+
+		/**
+		 * Build the front-end delivery map once from already-optimized attachments.
+		 *
+		 * Runs a single time after upgrading so images converted before this feature existed are
+		 * served as WebP too, without the user having to re-optimize.
+		 *
+		 * @return void
+		 */
+		public function maybe_build_url_map() {
+			if ( 'built' === (string) get_option( self::OPTION_MAP_BUILT, '' ) ) {
+				return;
+			}
+
+			$this->rebuild_url_map();
+			update_option( self::OPTION_MAP_BUILT, 'built', false );
+		}
+
+		/**
+		 * Rebuild the entire delivery map from every attachment's saved conversion data.
+		 *
+		 * @return void
+		 */
+		private function rebuild_url_map() {
+			$query = new WP_Query(
+				array(
+					'post_type'      => 'attachment',
+					'post_status'    => 'inherit',
+					'posts_per_page' => -1,
+					'fields'         => 'ids',
+					'no_found_rows'  => true,
+					'meta_key'       => self::META_ORIGINAL_DATA, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+				)
+			);
+
+			$post_ids = array_map( 'absint', (array) $query->posts );
+
+			if ( $post_ids ) {
+				update_meta_cache( 'post', $post_ids );
+			}
+
+			$map = array();
+
+			foreach ( $post_ids as $attachment_id ) {
+				$original_data = get_post_meta( $attachment_id, self::META_ORIGINAL_DATA, true );
+
+				if ( ! is_array( $original_data ) || empty( $original_data['url_map'] ) || ! is_array( $original_data['url_map'] ) ) {
+					continue;
+				}
+
+				foreach ( $original_data['url_map'] as $old => $new ) {
+					if ( $old && $new ) {
+						$map[ $old ] = $new;
+					}
+				}
+			}
+
+			update_option( self::OPTION_URL_MAP, $map, false );
+		}
+
+		/**
+		 * Drop a deleted attachment's URLs from the delivery map.
+		 *
+		 * @param int $attachment_id Attachment ID.
+		 * @return void
+		 */
+		public function on_delete_attachment( $attachment_id ) {
+			$original_data = get_post_meta( $attachment_id, self::META_ORIGINAL_DATA, true );
+
+			if ( is_array( $original_data ) && ! empty( $original_data['url_map'] ) && is_array( $original_data['url_map'] ) ) {
+				$this->remove_from_url_map( array_keys( $original_data['url_map'] ) );
+			}
 		}
 
 		/**
@@ -189,6 +453,8 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				'auto_optimize_uploads'    => true,
 				'reoptimize_from_original' => true,
 				'generate_alt_text'        => true,
+				// Serve WebP on the front end for already-used images, without editing pages.
+				'serve_webp_frontend'      => true,
 				'replace_post_content'     => true,
 				'keep_originals'           => true,
 			);
@@ -213,6 +479,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			$settings['auto_optimize_uploads']    = (bool) $settings['auto_optimize_uploads'];
 			$settings['reoptimize_from_original'] = (bool) $settings['reoptimize_from_original'];
 			$settings['generate_alt_text']        = (bool) $settings['generate_alt_text'];
+			$settings['serve_webp_frontend']      = ! empty( $settings['serve_webp_frontend'] );
 			$settings['replace_post_content']     = (bool) $settings['replace_post_content'];
 			$settings['keep_originals']           = true;
 
@@ -243,6 +510,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				'auto_optimize_uploads'    => ! empty( $input['auto_optimize_uploads'] ),
 				'reoptimize_from_original' => ! empty( $input['reoptimize_from_original'] ),
 				'generate_alt_text'        => ! empty( $input['generate_alt_text'] ),
+				'serve_webp_frontend'      => ! empty( $input['serve_webp_frontend'] ),
 				'replace_post_content'     => ! empty( $input['replace_post_content'] ),
 				'keep_originals'           => true,
 			);
@@ -477,7 +745,8 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 								<label class="swo-toggle"><input name="<?php echo $opt; ?>[auto_optimize_uploads]" type="checkbox" value="1" <?php checked( $settings['auto_optimize_uploads'] ); ?> /><span><?php esc_html_e( 'Optimize new uploads automatically', 'smart-webp-optimizer' ); ?></span></label>
 								<label class="swo-toggle"><input name="<?php echo $opt; ?>[reoptimize_from_original]" type="checkbox" value="1" <?php checked( $settings['reoptimize_from_original'] ); ?> /><span><?php esc_html_e( 'Re-optimize already-converted images from their saved originals', 'smart-webp-optimizer' ); ?></span></label>
 								<label class="swo-toggle"><input name="<?php echo $opt; ?>[generate_alt_text]" type="checkbox" value="1" <?php checked( $settings['generate_alt_text'] ); ?> /><span><?php esc_html_e( 'Generate missing alt text locally', 'smart-webp-optimizer' ); ?></span></label>
-								<label class="swo-toggle"><input name="<?php echo $opt; ?>[replace_post_content]" type="checkbox" value="1" <?php checked( $settings['replace_post_content'] ); ?> /><span><?php esc_html_e( 'Replace page and post image URLs', 'smart-webp-optimizer' ); ?></span></label>
+								<label class="swo-toggle"><input name="<?php echo $opt; ?>[serve_webp_frontend]" type="checkbox" value="1" <?php checked( $settings['serve_webp_frontend'] ); ?> /><span><?php esc_html_e( 'Serve WebP on the front end automatically (recommended — updates already-used images on every page and page builder without editing them)', 'smart-webp-optimizer' ); ?></span></label>
+								<label class="swo-toggle"><input name="<?php echo $opt; ?>[replace_post_content]" type="checkbox" value="1" <?php checked( $settings['replace_post_content'] ); ?> /><span><?php esc_html_e( 'Also rewrite image URLs permanently in post/page content (Classic & Block editor)', 'smart-webp-optimizer' ); ?></span></label>
 								<label class="swo-toggle is-locked"><input type="checkbox" value="1" checked disabled /><span><?php esc_html_e( 'Keep originals for rollback (always on)', 'smart-webp-optimizer' ); ?></span></label>
 							</div>
 						</div>
@@ -1036,6 +1305,10 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			if ( $settings['replace_post_content'] && ! empty( $url_map ) ) {
 				$replacement = $this->replace_urls_in_posts( $url_map );
 			}
+
+			// Register the mapping for front-end delivery regardless of the DB-rewrite setting,
+			// so already-used images (including in page builders) are served as WebP automatically.
+			$this->add_to_url_map( $url_map );
 
 			if ( $settings['generate_alt_text'] ) {
 				$this->maybe_generate_alt_text( $attachment_id );
@@ -2197,6 +2470,9 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				}
 
 				$this->replace_urls_in_posts( $reverse_map, $original_data['updated_posts'] ?? null );
+
+				// Stop serving WebP for this attachment on the front end.
+				$this->remove_from_url_map( array_keys( $url_map ) );
 			}
 
 			if ( ! empty( $original_data['created_files'] ) && is_array( $original_data['created_files'] ) ) {

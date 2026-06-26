@@ -22,7 +22,7 @@ if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
 function swo_uninstall_cleanup_site() {
 	global $wpdb;
 
-	$options = array( 'swo_settings', 'swo_queue', 'swo_log', 'swo_paused' );
+	$options = array( 'swo_settings', 'swo_queue', 'swo_log', 'swo_paused', 'swo_url_map', 'swo_url_map_built' );
 
 	foreach ( $options as $option ) {
 		delete_option( $option );
