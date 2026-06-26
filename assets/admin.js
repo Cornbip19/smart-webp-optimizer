@@ -1,14 +1,7 @@
 (function () {
 	'use strict';
 
-	var data = window.SWOData;
-
-	if (!data || !data.restUrl) {
-		return;
-	}
-
-	var root = data.restUrl.replace(/\/$/, '');
-	var nonce = data.nonce;
+	var data = window.SWOData || {};
 
 	var state = {
 		busy: false,
@@ -38,6 +31,14 @@
 		tabs: Array.prototype.slice.call(document.querySelectorAll('.swo-tab')),
 		panels: Array.prototype.slice.call(document.querySelectorAll('.swo-tabpanel'))
 	};
+
+	if (!data.restUrl) {
+		showLoadError(data.strings && data.strings.loadingFailed ? data.strings.loadingFailed : 'The optimizer UI could not load.');
+		return;
+	}
+
+	var root = data.restUrl.replace(/\/$/, '');
+	var nonce = data.nonce || '';
 
 	/* ---------- helpers ---------- */
 
@@ -75,10 +76,21 @@
 		}
 
 		return fetch(root + path, options).then(function (response) {
-			return response.json().then(function (payload) {
+			return response.text().then(function (text) {
+				var payload = {};
+
+				if (text) {
+					try {
+						payload = JSON.parse(text);
+					} catch (e) {
+						throw new Error('Invalid optimizer response. Check WordPress debug logs for PHP output.');
+					}
+				}
+
 				if (!response.ok) {
 					throw new Error(payload && payload.message ? payload.message : 'Request failed.');
 				}
+
 				return payload;
 			});
 		});
@@ -90,6 +102,15 @@
 		}
 		els.message.textContent = message || '';
 		els.message.classList.toggle('swo-error', Boolean(isError));
+	}
+
+	function showLoadError(message) {
+		setMessage(message, true);
+
+		if (els.paused) {
+			els.paused.textContent = 'UI error';
+			els.paused.classList.add('is-paused');
+		}
 	}
 
 	function setBusy(isBusy) {
@@ -170,7 +191,7 @@
 			if (data.paused) {
 				els.paused.textContent = 'Paused';
 			} else if (state.processing || state.rollingBack) {
-				els.paused.textContent = 'Working…';
+				els.paused.textContent = 'Working...';
 			} else {
 				els.paused.textContent = 'Ready';
 			}
@@ -203,9 +224,9 @@
 		}
 		if (els.progressLabel && !(els.progress && els.progress.classList.contains('is-indeterminate'))) {
 			if (queued > 0) {
-				els.progressLabel.textContent = number(completed) + ' / ' + number(total) + ' • ' + percent + '%';
+				els.progressLabel.textContent = number(completed) + ' / ' + number(total) + ' - ' + percent + '%';
 			} else if (completed > 0) {
-				els.progressLabel.textContent = 'Complete • ' + percent + '%';
+				els.progressLabel.textContent = 'Complete - ' + percent + '%';
 			} else {
 				els.progressLabel.textContent = 'Idle';
 			}
@@ -230,7 +251,7 @@
 	}
 
 	var TIER_LABEL = {
-		target: '≤ target',
+		target: '<= target',
 		within_max: 'within max',
 		best_effort: 'best effort',
 		skipped: 'skipped',
@@ -249,19 +270,19 @@
 		} else {
 			var detail = '';
 			if (item.orig_kb && item.new_kb) {
-				detail = number(item.orig_kb) + ' KB → <b>' + number(item.new_kb) + ' KB</b>';
+				detail = number(item.orig_kb) + ' KB -> <b>' + number(item.new_kb) + ' KB</b>';
 			}
 			if (item.saved_kb > 0) {
-				detail += (detail ? ' • ' : '') + 'saved ' + formatKb(item.saved_kb);
+				detail += (detail ? ' - ' : '') + 'saved ' + formatKb(item.saved_kb);
 			}
 			if (item.width && item.height) {
-				detail += (detail ? ' • ' : '') + number(item.width) + '×' + number(item.height) + ' px';
+				detail += (detail ? ' - ' : '') + number(item.width) + 'x' + number(item.height) + ' px';
 			}
 			if (item.lossless) {
-				detail += (detail ? ' • ' : '') + 'lossless';
+				detail += (detail ? ' - ' : '') + 'lossless';
 			}
 			if (item.files) {
-				detail += (detail ? ' • ' : '') + number(item.files) + ' file' + (item.files === 1 ? '' : 's');
+				detail += (detail ? ' - ' : '') + number(item.files) + ' file' + (item.files === 1 ? '' : 's');
 			}
 			sizes = '<span class="swo-result-sizes">' + (detail || 'Optimized') + '</span>';
 		}
@@ -316,9 +337,9 @@
 		if (els.sessionSummary) {
 			var s = state.session;
 			els.sessionSummary.hidden = false;
-			els.sessionSummary.textContent = s.count + ' processed • ' +
-				s.target + ' on target • ' + s.within + ' within max • ' +
-				s.skipped + ' skipped • ' + s.error + ' errors';
+			els.sessionSummary.textContent = s.count + ' processed - ' +
+				s.target + ' on target - ' + s.within + ' within max - ' +
+				s.skipped + ' skipped - ' + s.error + ' errors';
 		}
 	}
 
@@ -330,8 +351,8 @@
 
 	function scan() {
 		setBusy(true);
-		setIndeterminate(true, 'Scanning…');
-		setMessage('Scanning the Media Library…');
+		setIndeterminate(true, 'Scanning...');
+		setMessage('Scanning the Media Library...');
 
 		request('/scan', 'POST', { force: false })
 			.then(function (data) {
@@ -339,9 +360,9 @@
 				renderStatus(data);
 				var queued = Number(data.queue_count || 0);
 				if (queued > 0) {
-					setMessage('Scan complete — ' + number(queued) + ' image(s) queued. Click “Optimize Queue” to start.');
+					setMessage('Scan complete - ' + number(queued) + ' image(s) queued. Click "Optimize Queue" to start.');
 				} else {
-					setMessage('Scan complete — nothing new to optimize. Use “Rollback all” first to re-process existing images.');
+					setMessage('Scan complete - nothing new to optimize. Use "Rollback all" first to re-process existing images.');
 				}
 			})
 			.catch(function (error) {
@@ -360,7 +381,7 @@
 
 		state.processing = true;
 		setBusy(true);
-		setMessage('Optimizing queued images…');
+		setMessage('Optimizing queued images...');
 
 		function next() {
 			return request('/process', 'POST', { batch_size: 3 }).then(function (data) {
@@ -372,7 +393,7 @@
 					return;
 				}
 				if (Number(data.queue_count || 0) <= 0) {
-					setMessage('Queue complete — saved ' + formatKb(state.session.savedKb) + ' across ' + number(state.session.count) + ' image(s) this run.');
+					setMessage('Queue complete - saved ' + formatKb(state.session.savedKb) + ' across ' + number(state.session.count) + ' image(s) this run.');
 					return;
 				}
 				return next();
@@ -392,7 +413,7 @@
 
 	function setPaused(paused) {
 		setBusy(true);
-		setMessage(paused ? 'Pausing…' : 'Resuming…');
+		setMessage(paused ? 'Pausing...' : 'Resuming...');
 
 		request('/pause', 'POST', { paused: paused })
 			.then(function (data) {
@@ -417,8 +438,8 @@
 
 		state.rollingBack = true;
 		setBusy(true);
-		setIndeterminate(true, 'Rolling back…');
-		setMessage('Rolling back optimized images…');
+		setIndeterminate(true, 'Rolling back...');
+		setMessage('Rolling back optimized images...');
 
 		var failedTotal = 0;
 		var lastError = '';

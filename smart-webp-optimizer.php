@@ -3,7 +3,7 @@
  * Plugin Name: Smart WebP Optimizer
  * Plugin URI: https://github.com/Cornbip19/smart-webp-optimizer
  * Description: Converts Media Library images to WebP, targets small file sizes without changing image dimensions by default, serves WebP on the front end automatically, and fills missing alt text.
- * Version: 1.3.1
+ * Version: 1.3.2
  * Author: Cornbip19
  * Author URI: https://github.com/Cornbip19
  * License: GPL-2.0-or-later
@@ -33,7 +33,8 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 	 */
 	final class SWO_Smart_WebP_Optimizer {
 		// Keep in sync with the "Version" header above when shipping a release.
-		const VERSION              = '1.3.1';
+		const VERSION              = '1.3.2';
+		const SETTINGS_SCHEMA      = 2;
 		const OPTION_SETTINGS      = 'swo_settings';
 		const OPTION_QUEUE         = 'swo_queue';
 		const OPTION_LOG           = 'swo_log';
@@ -60,6 +61,13 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		 * @var bool
 		 */
 		private $optimizing_upload = false;
+
+		/**
+		 * Admin page hook returned by add_media_page().
+		 *
+		 * @var string
+		 */
+		private $admin_page_hook = '';
 
 		/**
 		 * Get singleton instance.
@@ -175,8 +183,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), array( $this, 'plugin_action_links' ) );
 			add_action( 'wp_initialize_site', array( __CLASS__, 'on_new_site' ), 100 );
 
-			// Front-end WebP delivery: rewrite already-used image URLs to their WebP versions at
-			// output time, so pages built with any editor or page builder serve WebP without edits.
+			// Front-end WebP delivery: add WebP candidates while keeping original URLs as fallback.
 			if ( ! is_admin() ) {
 				add_action( 'template_redirect', array( $this, 'maybe_start_frontend_rewrite' ), 0 );
 			}
@@ -187,17 +194,15 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		/* -------------------------------------------------------------------------
 		 * Front-end WebP delivery
 		 *
-		 * The optimizer renames files (image.jpg -> image-swo.webp), so image URLs
-		 * hard-coded into post content, widgets, or page-builder data keep pointing at
-		 * the original files (which are retained for rollback). Rather than editing
-		 * every page, we rewrite known original URLs to their WebP versions in the
-		 * page output. This covers Gutenberg, Classic, and every page builder because
-		 * it operates on the final rendered HTML, and it is fully reversible (rollback
-		 * removes the mapping and the toggle disables it).
+		 * The optimizer writes image.jpg as image-swo.webp and keeps the original on disk.
+		 * Front-end delivery should prefer WebP where available without making the page
+		 * require WebP support. Rendered img tags are wrapped in picture/source markup,
+		 * existing WebP-only img URLs are restored to original fallback URLs, and inline
+		 * background URLs are upgraded to image-set() when possible.
 		 * ---------------------------------------------------------------------- */
 
 		/**
-		 * Start output buffering on front-end page views so image URLs can be rewritten to WebP.
+		 * Start output buffering on front-end page views so WebP fallbacks can be added.
 		 *
 		 * @return void
 		 */
@@ -206,7 +211,9 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				return;
 			}
 
-			if ( empty( $this->get_url_map() ) ) {
+			$maps = $this->get_delivery_maps();
+
+			if ( empty( $maps['original_to_webp'] ) && empty( $maps['webp_to_original'] ) ) {
 				return;
 			}
 
@@ -245,10 +252,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		}
 
 		/**
-		 * Rewrite original image URLs to their WebP versions in a block of HTML.
-		 *
-		 * Uses strtr() for a single longest-match-first pass over the page, replacing only the
-		 * exact original URLs we created WebP versions for (no guessing, no false positives).
+		 * Add fallback-preserving WebP delivery markup to a block of HTML.
 		 *
 		 * @param string $html Buffered HTML.
 		 * @return string
@@ -258,13 +262,16 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				return $html;
 			}
 
-			$map = $this->get_url_map();
+			$maps = $this->get_delivery_maps();
 
-			if ( empty( $map ) ) {
+			if ( empty( $maps['original_to_webp'] ) && empty( $maps['webp_to_original'] ) ) {
 				return $html;
 			}
 
-			return strtr( $html, $map );
+			$html = $this->rewrite_img_tags_with_webp_fallback( $html, $maps );
+			$html = $this->rewrite_inline_backgrounds_with_image_set( $html, $maps );
+
+			return $html;
 		}
 
 		/**
@@ -283,23 +290,479 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			$stored = is_array( $stored ) ? $stored : array();
 			$map    = array();
 
-			// Match both http:// and https:// in stored content (sites that switched to SSL after
-			// inserting images), always rewriting to the WebP URL in the site's current scheme.
+			// Match both http:// and https:// in stored content for sites that switched schemes.
 			foreach ( $stored as $old => $new ) {
 				if ( ! $old || ! $new ) {
 					continue;
 				}
 
-				$map[ $old ] = $new;
-
-				if ( 0 === strpos( $old, 'https://' ) ) {
-					$map[ 'http://' . substr( $old, 8 ) ] = $new;
-				} elseif ( 0 === strpos( $old, 'http://' ) ) {
-					$map[ 'https://' . substr( $old, 7 ) ] = $new;
-				}
+				$this->add_scheme_variant( $map, $old, $new );
 			}
 
 			return $map;
+		}
+
+		/**
+		 * Get forward and reverse maps for front-end delivery.
+		 *
+		 * @return array
+		 */
+		private function get_delivery_maps() {
+			static $maps = null;
+
+			if ( null !== $maps ) {
+				return $maps;
+			}
+
+			$original_to_webp = $this->get_url_map();
+			$webp_to_original = array();
+
+			foreach ( $original_to_webp as $original => $webp ) {
+				if ( $original && $webp ) {
+					$this->add_scheme_variant( $webp_to_original, $webp, $original );
+				}
+			}
+
+			$maps = array(
+				'original_to_webp' => $original_to_webp,
+				'webp_to_original' => $webp_to_original,
+			);
+
+			return $maps;
+		}
+
+		/**
+		 * Add a URL map entry and an http/https alternate for the key.
+		 *
+		 * @param array  $map   Map to mutate.
+		 * @param string $key   Source URL.
+		 * @param string $value Target URL.
+		 * @return void
+		 */
+		private function add_scheme_variant( &$map, $key, $value ) {
+			$map[ $key ] = $value;
+
+			if ( 0 === strpos( $key, 'https://' ) ) {
+				$map[ 'http://' . substr( $key, 8 ) ] = $this->url_with_scheme( $value, 'http' );
+			} elseif ( 0 === strpos( $key, 'http://' ) ) {
+				$map[ 'https://' . substr( $key, 7 ) ] = $this->url_with_scheme( $value, 'https' );
+			}
+		}
+
+		/**
+		 * Return a URL with the requested http/https scheme when possible.
+		 *
+		 * @param string $url    URL to adjust.
+		 * @param string $scheme Target scheme.
+		 * @return string
+		 */
+		private function url_with_scheme( $url, $scheme ) {
+			if ( 0 === strpos( $url, 'https://' ) || 0 === strpos( $url, 'http://' ) ) {
+				return preg_replace( '/^https?:\/\//i', $scheme . '://', $url, 1 );
+			}
+
+			return $url;
+		}
+
+		/**
+		 * Wrap eligible img tags in picture markup with original fallback URLs preserved.
+		 *
+		 * @param string $html Buffered HTML.
+		 * @param array  $maps Delivery maps.
+		 * @return string
+		 */
+		private function rewrite_img_tags_with_webp_fallback( $html, $maps ) {
+			if ( ! preg_match_all( '/<img\b[^>]*>/i', $html, $matches, PREG_OFFSET_CAPTURE ) ) {
+				return $html;
+			}
+
+			$out  = '';
+			$last = 0;
+
+			foreach ( $matches[0] as $match ) {
+				$tag    = $match[0];
+				$offset = (int) $match[1];
+
+				$out .= substr( $html, $last, $offset - $last );
+
+				if ( $this->is_inside_picture_tag( $html, $offset ) ) {
+					$out .= $tag;
+				} else {
+					$out .= $this->rewrite_single_img_tag( $tag, $maps );
+				}
+
+				$last = $offset + strlen( $tag );
+			}
+
+			$out .= substr( $html, $last );
+
+			return $out;
+		}
+
+		/**
+		 * Determine whether a tag offset is already inside an open picture element.
+		 *
+		 * @param string $html   Full HTML.
+		 * @param int    $offset Current tag offset.
+		 * @return bool
+		 */
+		private function is_inside_picture_tag( $html, $offset ) {
+			$before        = substr( $html, 0, $offset );
+			$last_open     = strripos( $before, '<picture' );
+			$last_close    = strripos( $before, '</picture>' );
+			$has_open      = false !== $last_open;
+			$closed_after  = false !== $last_close && $last_close > $last_open;
+
+			return $has_open && ! $closed_after;
+		}
+
+		/**
+		 * Build picture markup for one img tag when a WebP candidate is known.
+		 *
+		 * @param string $tag  Img tag.
+		 * @param array  $maps Delivery maps.
+		 * @return string
+		 */
+		private function rewrite_single_img_tag( $tag, $maps ) {
+			$src    = $this->get_tag_attribute( $tag, 'src' );
+			$srcset = $this->get_tag_attribute( $tag, 'srcset' );
+			$sizes  = $this->get_tag_attribute( $tag, 'sizes' );
+
+			if ( '' === $src && '' === $srcset ) {
+				return $tag;
+			}
+
+			$webp_srcset = $this->srcset_to_webp( $srcset, $maps );
+
+			if ( '' === $webp_srcset && '' !== $src ) {
+				$webp_src = $this->map_url_to_webp( $src, $maps );
+
+				if ( $webp_src ) {
+					$webp_srcset = $webp_src;
+				}
+			}
+
+			if ( '' === $webp_srcset ) {
+				return $tag;
+			}
+
+			if ( '' !== $src ) {
+				$fallback_src = $this->map_url_to_original( $src, $maps );
+
+				if ( $fallback_src ) {
+					$tag = $this->set_tag_attribute( $tag, 'src', $fallback_src );
+				}
+			}
+
+			if ( '' !== $srcset ) {
+				$fallback_srcset = $this->srcset_to_original( $srcset, $maps );
+				$tag             = $this->set_tag_attribute( $tag, 'srcset', $fallback_srcset );
+			}
+
+			$source = '<source type="image/webp" srcset="' . esc_attr( $webp_srcset ) . '"';
+
+			if ( '' !== $sizes ) {
+				$source .= ' sizes="' . esc_attr( $sizes ) . '"';
+			}
+
+			$source .= '>';
+
+			return '<picture>' . $source . $tag . '</picture>';
+		}
+
+		/**
+		 * Rewrite inline background url() values to image-set() where a WebP pair exists.
+		 *
+		 * @param string $html Buffered HTML.
+		 * @param array  $maps Delivery maps.
+		 * @return string
+		 */
+		private function rewrite_inline_backgrounds_with_image_set( $html, $maps ) {
+			return preg_replace_callback(
+				'/\sstyle\s*=\s*(["\'])(.*?)\1/si',
+				function ( $match ) use ( $maps ) {
+					$style = html_entity_decode( $match[2], ENT_QUOTES, 'UTF-8' );
+
+					if ( false === stripos( $style, 'background' ) || false !== stripos( $style, 'image-set(' ) || false === stripos( $style, 'url(' ) ) {
+						return $match[0];
+					}
+
+					$new_style    = array();
+					$changed      = false;
+					$declarations = explode( ';', $style );
+
+					foreach ( $declarations as $declaration ) {
+						$declaration = trim( $declaration );
+
+						if ( '' === $declaration ) {
+							continue;
+						}
+
+						$rewritten = $this->rewrite_background_declaration_with_image_set( $declaration, $maps );
+
+						if ( 1 !== count( $rewritten ) || $rewritten[0] !== $declaration ) {
+							$changed = true;
+						}
+
+						foreach ( $rewritten as $rewritten_declaration ) {
+							$new_style[] = $rewritten_declaration;
+						}
+					}
+
+					if ( ! $changed ) {
+						return $match[0];
+					}
+
+					return ' style="' . esc_attr( implode( '; ', $new_style ) ) . '"';
+				},
+				$html
+			);
+		}
+
+		/**
+		 * Duplicate one background declaration with image-set(), preserving the original fallback.
+		 *
+		 * @param string $declaration CSS declaration.
+		 * @param array  $maps        Delivery maps.
+		 * @return array
+		 */
+		private function rewrite_background_declaration_with_image_set( $declaration, $maps ) {
+			if ( false === stripos( $declaration, 'background' ) || false === stripos( $declaration, 'url(' ) ) {
+				return array( $declaration );
+			}
+
+			$has_pair = false;
+
+			$fallback_declaration = preg_replace_callback(
+				'/url\(\s*(["\']?)(.*?)\1\s*\)/i',
+				function ( $url_match ) use ( $maps, &$has_pair ) {
+					$url      = trim( $url_match[2] );
+					$webp_url = $this->map_url_to_webp( $url, $maps );
+					$orig_url = $this->map_url_to_original( $url, $maps );
+
+					if ( ! $webp_url && $orig_url ) {
+						$webp_url = $url;
+					}
+
+					if ( ! $orig_url && $webp_url ) {
+						$orig_url = $url;
+					}
+
+					if ( ! $webp_url || ! $orig_url || $webp_url === $orig_url ) {
+						return $url_match[0];
+					}
+
+					$has_pair = true;
+
+					return 'url("' . $this->css_url( $orig_url ) . '")';
+				},
+				$declaration
+			);
+
+			if ( ! $has_pair ) {
+				return array( $declaration );
+			}
+
+			$webp_declaration = preg_replace_callback(
+				'/url\(\s*(["\']?)(.*?)\1\s*\)/i',
+				function ( $url_match ) use ( $maps ) {
+					$url      = trim( $url_match[2] );
+					$webp_url = $this->map_url_to_webp( $url, $maps );
+					$orig_url = $this->map_url_to_original( $url, $maps );
+
+					if ( ! $webp_url && $orig_url ) {
+						$webp_url = $url;
+					}
+
+					if ( ! $orig_url && $webp_url ) {
+						$orig_url = $url;
+					}
+
+					if ( ! $webp_url || ! $orig_url || $webp_url === $orig_url ) {
+						return $url_match[0];
+					}
+
+					return 'image-set(url("' . $this->css_url( $webp_url ) . '") type("image/webp"), url("' . $this->css_url( $orig_url ) . '"))';
+				},
+				$declaration
+			);
+
+			return array( $fallback_declaration, $webp_declaration );
+		}
+
+		/**
+		 * Convert a srcset to WebP-only candidates where mappings exist.
+		 *
+		 * @param string $srcset Srcset attribute.
+		 * @param array  $maps   Delivery maps.
+		 * @return string
+		 */
+		private function srcset_to_webp( $srcset, $maps ) {
+			$candidates = $this->parse_srcset( $srcset );
+			$rewritten  = array();
+
+			foreach ( $candidates as $candidate ) {
+				$webp_url = $this->map_url_to_webp( $candidate['url'], $maps );
+
+				if ( $webp_url ) {
+					$rewritten[] = trim( $webp_url . ( $candidate['descriptor'] ? ' ' . $candidate['descriptor'] : '' ) );
+				}
+			}
+
+			return implode( ', ', $rewritten );
+		}
+
+		/**
+		 * Convert WebP URLs in a srcset back to original fallback URLs.
+		 *
+		 * @param string $srcset Srcset attribute.
+		 * @param array  $maps   Delivery maps.
+		 * @return string
+		 */
+		private function srcset_to_original( $srcset, $maps ) {
+			$candidates = $this->parse_srcset( $srcset );
+			$rewritten  = array();
+
+			foreach ( $candidates as $candidate ) {
+				$url        = $candidate['url'];
+				$orig_url   = $this->map_url_to_original( $url, $maps );
+				$rewritten[] = trim( ( $orig_url ? $orig_url : $url ) . ( $candidate['descriptor'] ? ' ' . $candidate['descriptor'] : '' ) );
+			}
+
+			return implode( ', ', $rewritten );
+		}
+
+		/**
+		 * Parse a srcset into URL and descriptor pairs.
+		 *
+		 * @param string $srcset Srcset attribute.
+		 * @return array
+		 */
+		private function parse_srcset( $srcset ) {
+			$items = array();
+
+			foreach ( explode( ',', (string) $srcset ) as $part ) {
+				$part = trim( $part );
+
+				if ( '' === $part ) {
+					continue;
+				}
+
+				$bits = preg_split( '/\s+/', $part, 2 );
+
+				$items[] = array(
+					'url'        => isset( $bits[0] ) ? trim( $bits[0] ) : '',
+					'descriptor' => isset( $bits[1] ) ? trim( $bits[1] ) : '',
+				);
+			}
+
+			return $items;
+		}
+
+		/**
+		 * Find a WebP URL for an original or already-WebP URL.
+		 *
+		 * @param string $url  URL to map.
+		 * @param array  $maps Delivery maps.
+		 * @return string
+		 */
+		private function map_url_to_webp( $url, $maps ) {
+			$url = html_entity_decode( trim( (string) $url ), ENT_QUOTES, 'UTF-8' );
+
+			if ( isset( $maps['original_to_webp'][ $url ] ) ) {
+				return $maps['original_to_webp'][ $url ];
+			}
+
+			if ( isset( $maps['webp_to_original'][ $url ] ) ) {
+				return $url;
+			}
+
+			return '';
+		}
+
+		/**
+		 * Find an original URL for a WebP URL.
+		 *
+		 * @param string $url  URL to map.
+		 * @param array  $maps Delivery maps.
+		 * @return string
+		 */
+		private function map_url_to_original( $url, $maps ) {
+			$url = html_entity_decode( trim( (string) $url ), ENT_QUOTES, 'UTF-8' );
+
+			if ( isset( $maps['webp_to_original'][ $url ] ) ) {
+				return $maps['webp_to_original'][ $url ];
+			}
+
+			if ( isset( $maps['original_to_webp'][ $url ] ) ) {
+				return $url;
+			}
+
+			return '';
+		}
+
+		/**
+		 * Read an attribute from a simple HTML tag.
+		 *
+		 * @param string $tag  Tag HTML.
+		 * @param string $name Attribute name.
+		 * @return string
+		 */
+		private function get_tag_attribute( $tag, $name ) {
+			if ( ! preg_match( '/\s' . preg_quote( $name, '/' ) . '\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'>]+))/i', $tag, $match ) ) {
+				return '';
+			}
+
+			$value = '';
+
+			if ( isset( $match[1] ) && '' !== $match[1] ) {
+				$value = $match[1];
+			} elseif ( isset( $match[2] ) && '' !== $match[2] ) {
+				$value = $match[2];
+			} elseif ( isset( $match[3] ) ) {
+				$value = $match[3];
+			}
+
+			return html_entity_decode( $value, ENT_QUOTES, 'UTF-8' );
+		}
+
+		/**
+		 * Set an attribute on a simple HTML tag.
+		 *
+		 * @param string $tag   Tag HTML.
+		 * @param string $name  Attribute name.
+		 * @param string $value Attribute value.
+		 * @return string
+		 */
+		private function set_tag_attribute( $tag, $name, $value ) {
+			$escaped = esc_attr( $value );
+			$pattern = '/\s(' . preg_quote( $name, '/' ) . ')\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s"\'>]+)/i';
+
+			if ( preg_match( $pattern, $tag ) ) {
+				return preg_replace_callback(
+					$pattern,
+					static function ( $match ) use ( $escaped ) {
+						return ' ' . $match[1] . '="' . $escaped . '"';
+					},
+					$tag,
+					1
+				);
+			}
+
+			$closing = preg_match( '/\s*\/>$/', $tag ) ? ' />' : '>';
+			$tag     = preg_replace( '/\s*\/?>$/', '', $tag );
+
+			return $tag . ' ' . $name . '="' . $escaped . '"' . $closing;
+		}
+
+		/**
+		 * Escape a URL for use inside a CSS url("...") value.
+		 *
+		 * @param string $url URL.
+		 * @return string
+		 */
+		private function css_url( $url ) {
+			return str_replace( '"', '%22', $url );
 		}
 
 		/**
@@ -440,6 +903,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		 */
 		public static function default_settings() {
 			return array(
+				'settings_version'         => self::SETTINGS_SCHEMA,
 				'target_kb'                => 75,
 				'max_kb'                   => 200,
 				'min_quality'              => 72,
@@ -455,7 +919,8 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				'generate_alt_text'        => true,
 				// Serve WebP on the front end for already-used images, without editing pages.
 				'serve_webp_frontend'      => true,
-				'replace_post_content'     => true,
+				// Off for new installs. Front-end picture/image-set delivery keeps fallbacks.
+				'replace_post_content'     => false,
 				'keep_originals'           => true,
 			);
 		}
@@ -466,9 +931,16 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		 * @return array
 		 */
 		private function get_settings() {
-			$saved    = get_option( self::OPTION_SETTINGS, array() );
-			$settings = wp_parse_args( is_array( $saved ) ? $saved : array(), self::default_settings() );
+			$saved          = get_option( self::OPTION_SETTINGS, array() );
+			$saved          = is_array( $saved ) ? $saved : array();
+			$defaults       = self::default_settings();
+			$needs_migration = empty( $saved['settings_version'] )
+				|| (int) $saved['settings_version'] !== self::SETTINGS_SCHEMA
+				|| ! empty( array_diff_key( $saved, $defaults ) );
+			$saved          = $this->migrate_settings( $saved );
+			$settings       = array_intersect_key( wp_parse_args( $saved, $defaults ), $defaults );
 
+			$settings['settings_version']         = self::SETTINGS_SCHEMA;
 			$settings['target_kb']                = max( 1, absint( $settings['target_kb'] ) );
 			$settings['max_kb']                   = max( $settings['target_kb'], absint( $settings['max_kb'] ) );
 			$settings['min_quality']              = min( 100, max( 1, absint( $settings['min_quality'] ) ) );
@@ -483,7 +955,34 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			$settings['replace_post_content']     = (bool) $settings['replace_post_content'];
 			$settings['keep_originals']           = true;
 
+			if ( $needs_migration ) {
+				update_option( self::OPTION_SETTINGS, $settings, false );
+			}
+
 			return $settings;
+		}
+
+		/**
+		 * Migrate saved settings without overwriting explicit user choices.
+		 *
+		 * @param array $saved Saved settings.
+		 * @return array
+		 */
+		private function migrate_settings( $saved ) {
+			if ( empty( $saved['settings_version'] ) ) {
+				if ( ! array_key_exists( 'serve_webp_frontend', $saved ) ) {
+					$saved['serve_webp_frontend'] = true;
+				}
+
+				if ( ! array_key_exists( 'replace_post_content', $saved ) ) {
+					// Older plugin versions permanently replaced content by default.
+					$saved['replace_post_content'] = true;
+				}
+			}
+
+			$saved['settings_version'] = self::SETTINGS_SCHEMA;
+
+			return $saved;
 		}
 
 		/**
@@ -500,6 +999,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			$min_dimension = min( 8192, max( self::ABS_MIN_DIMENSION, absint( $input['min_dimension'] ?? $defaults['min_dimension'] ) ) );
 
 			return array(
+				'settings_version'         => self::SETTINGS_SCHEMA,
 				'target_kb'                => $target_kb,
 				'max_kb'                   => min( 4096, max( $target_kb, absint( $input['max_kb'] ?? $defaults['max_kb'] ) ) ),
 				'min_quality'              => min( 100, max( 1, absint( $input['min_quality'] ?? $defaults['min_quality'] ) ) ),
@@ -552,7 +1052,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		 * @return void
 		 */
 		public function register_admin_page() {
-			add_media_page(
+			$this->admin_page_hook = add_media_page(
 				__( 'Image Optimizer', 'smart-webp-optimizer' ),
 				__( 'Image Optimizer', 'smart-webp-optimizer' ),
 				'manage_options',
@@ -568,24 +1068,27 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		 * @return void
 		 */
 		public function enqueue_admin_assets( $hook ) {
-			if ( false === strpos( $hook, 'smart-webp-optimizer' ) ) {
+			if ( $hook !== $this->admin_page_hook ) {
 				return;
 			}
 
 			$base_url = plugin_dir_url( __FILE__ );
+			$base_dir = plugin_dir_path( __FILE__ );
+			$css_file = $base_dir . 'assets/admin.css';
+			$js_file  = $base_dir . 'assets/admin.js';
 
 			wp_enqueue_style(
 				'swo-admin',
 				$base_url . 'assets/admin.css',
 				array(),
-				self::VERSION
+				$this->asset_version( $css_file )
 			);
 
 			wp_enqueue_script(
 				'swo-admin',
 				$base_url . 'assets/admin.js',
 				array(),
-				self::VERSION,
+				$this->asset_version( $js_file ),
 				true
 			);
 
@@ -598,10 +1101,21 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 					'webpSupported'     => $this->webp_supported(),
 					'losslessSupported' => $this->lossless_supported(),
 					'strings'           => array(
-						'webpUnsupported' => __( 'This server’s image library cannot create WebP files. Ask your host to enable WebP support in Imagick or GD, or the optimizer will be unable to convert images.', 'smart-webp-optimizer' ),
+						'webpUnsupported' => __( 'This server image library cannot create WebP files. Ask your host to enable WebP support in Imagick or GD, or the optimizer will be unable to convert images.', 'smart-webp-optimizer' ),
+						'loadingFailed'   => __( 'The optimizer UI could not load. Refresh the page, then check your browser console or WordPress debug log if this continues.', 'smart-webp-optimizer' ),
 					),
 				)
 			);
+		}
+
+		/**
+		 * Return a cache-busting version for an asset.
+		 *
+		 * @param string $path Asset path.
+		 * @return string
+		 */
+		private function asset_version( $path ) {
+			return is_readable( $path ) ? (string) filemtime( $path ) : self::VERSION;
 		}
 
 		/**
@@ -626,13 +1140,13 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 							<p class="swo-subtitle"><?php esc_html_e( 'Compress and convert your Media Library to WebP under your size target.', 'smart-webp-optimizer' ); ?></p>
 						</div>
 					</div>
-					<span class="swo-status-pill" id="swo-paused-state"><?php esc_html_e( 'Loading…', 'smart-webp-optimizer' ); ?></span>
+					<span class="swo-status-pill" id="swo-paused-state"><?php esc_html_e( 'Loading...', 'smart-webp-optimizer' ); ?></span>
 				</header>
 
 				<?php if ( ! $this->webp_supported() ) : ?>
 					<div class="swo-notice swo-notice-error" role="alert">
 						<strong><?php esc_html_e( 'WebP support not detected.', 'smart-webp-optimizer' ); ?></strong>
-						<?php esc_html_e( 'This server’s image library (Imagick or GD) cannot create WebP files, so the optimizer cannot convert images. Please ask your host to enable WebP support.', 'smart-webp-optimizer' ); ?>
+						<?php esc_html_e( 'This server image library (Imagick or GD) cannot create WebP files, so the optimizer cannot convert images. Please ask your host to enable WebP support.', 'smart-webp-optimizer' ); ?>
 					</div>
 				<?php elseif ( ! $this->lossless_supported() ) : ?>
 					<div class="swo-notice swo-notice-warning" role="status">
@@ -648,11 +1162,11 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 
 				<section class="swo-tabpanel is-active" id="swo-panel-dashboard" data-panel="dashboard" role="tabpanel" aria-labelledby="swo-tab-dashboard">
 					<div class="swo-stats" id="swo-stats" aria-live="polite">
-						<div class="swo-stat" data-accent="supported"><strong data-stat="supported_total">—</strong><span><?php esc_html_e( 'Supported images', 'smart-webp-optimizer' ); ?></span></div>
-						<div class="swo-stat" data-accent="queued"><strong data-stat="queue_count">—</strong><span><?php esc_html_e( 'Queued', 'smart-webp-optimizer' ); ?></span></div>
-						<div class="swo-stat" data-accent="optimized"><strong data-stat="optimized">—</strong><span><?php esc_html_e( 'Optimized', 'smart-webp-optimizer' ); ?></span></div>
-						<div class="swo-stat" data-accent="skipped"><strong data-stat="skipped">—</strong><span><?php esc_html_e( 'Skipped', 'smart-webp-optimizer' ); ?></span></div>
-						<div class="swo-stat" data-accent="error"><strong data-stat="error">—</strong><span><?php esc_html_e( 'Errors', 'smart-webp-optimizer' ); ?></span></div>
+						<div class="swo-stat" data-accent="supported"><strong data-stat="supported_total">-</strong><span><?php esc_html_e( 'Supported images', 'smart-webp-optimizer' ); ?></span></div>
+						<div class="swo-stat" data-accent="queued"><strong data-stat="queue_count">-</strong><span><?php esc_html_e( 'Queued', 'smart-webp-optimizer' ); ?></span></div>
+						<div class="swo-stat" data-accent="optimized"><strong data-stat="optimized">-</strong><span><?php esc_html_e( 'Optimized', 'smart-webp-optimizer' ); ?></span></div>
+						<div class="swo-stat" data-accent="skipped"><strong data-stat="skipped">-</strong><span><?php esc_html_e( 'Skipped', 'smart-webp-optimizer' ); ?></span></div>
+						<div class="swo-stat" data-accent="error"><strong data-stat="error">-</strong><span><?php esc_html_e( 'Errors', 'smart-webp-optimizer' ); ?></span></div>
 						<div class="swo-stat" data-accent="saved"><strong id="swo-saved">0 KB</strong><span><?php esc_html_e( 'Saved this run', 'smart-webp-optimizer' ); ?></span></div>
 					</div>
 
@@ -724,7 +1238,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 								</div>
 
 								<label class="swo-toggle"><input name="<?php echo $opt; ?>[allow_downscale]" type="checkbox" value="1" <?php checked( $settings['allow_downscale'] ); ?> /><span><?php esc_html_e( 'Allow resizing large images to meet the target size (never below the minimum dimension below)', 'smart-webp-optimizer' ); ?></span></label>
-								<p class="description"><?php esc_html_e( 'Leave this off to guarantee image dimensions never change — recommended for sites with page builders or carefully sized layouts.', 'smart-webp-optimizer' ); ?></p>
+								<p class="description"><?php esc_html_e( 'Leave this off to guarantee image dimensions never change - recommended for sites with page builders or carefully sized layouts.', 'smart-webp-optimizer' ); ?></p>
 
 								<div class="swo-field-inline">
 									<div class="swo-field">
@@ -745,7 +1259,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 								<label class="swo-toggle"><input name="<?php echo $opt; ?>[auto_optimize_uploads]" type="checkbox" value="1" <?php checked( $settings['auto_optimize_uploads'] ); ?> /><span><?php esc_html_e( 'Optimize new uploads automatically', 'smart-webp-optimizer' ); ?></span></label>
 								<label class="swo-toggle"><input name="<?php echo $opt; ?>[reoptimize_from_original]" type="checkbox" value="1" <?php checked( $settings['reoptimize_from_original'] ); ?> /><span><?php esc_html_e( 'Re-optimize already-converted images from their saved originals', 'smart-webp-optimizer' ); ?></span></label>
 								<label class="swo-toggle"><input name="<?php echo $opt; ?>[generate_alt_text]" type="checkbox" value="1" <?php checked( $settings['generate_alt_text'] ); ?> /><span><?php esc_html_e( 'Generate missing alt text locally', 'smart-webp-optimizer' ); ?></span></label>
-								<label class="swo-toggle"><input name="<?php echo $opt; ?>[serve_webp_frontend]" type="checkbox" value="1" <?php checked( $settings['serve_webp_frontend'] ); ?> /><span><?php esc_html_e( 'Serve WebP on the front end automatically (recommended — updates already-used images on every page and page builder without editing them)', 'smart-webp-optimizer' ); ?></span></label>
+								<label class="swo-toggle"><input name="<?php echo $opt; ?>[serve_webp_frontend]" type="checkbox" value="1" <?php checked( $settings['serve_webp_frontend'] ); ?> /><span><?php esc_html_e( 'Serve WebP on the front end automatically (recommended - updates already-used images on every page and page builder without editing them)', 'smart-webp-optimizer' ); ?></span></label>
 								<label class="swo-toggle"><input name="<?php echo $opt; ?>[replace_post_content]" type="checkbox" value="1" <?php checked( $settings['replace_post_content'] ); ?> /><span><?php esc_html_e( 'Also rewrite image URLs permanently in post/page content (Classic & Block editor)', 'smart-webp-optimizer' ); ?></span></label>
 								<label class="swo-toggle is-locked"><input type="checkbox" value="1" checked disabled /><span><?php esc_html_e( 'Keep originals for rollback (always on)', 'smart-webp-optimizer' ); ?></span></label>
 							</div>
@@ -1234,7 +1748,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 
 				$target_url = $this->path_to_url( $conversion['target_path'] );
 
-				if ( $variant['url'] && $target_url ) {
+				if ( $variant['url'] && $target_url && file_exists( $conversion['target_path'] ) && $this->is_valid_webp( $conversion['target_path'] ) ) {
 					$url_map[ $variant['url'] ] = $target_url;
 				}
 
@@ -1322,7 +1836,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			$all_target  = ( 0 === $summary['within_max'] + $summary['best_effort'] );
 			$largest_kb  = round( $summary['max_size'] / 1024, 1 );
 			$dims        = ( isset( $new_metadata['width'], $new_metadata['height'] ) && $new_metadata['width'] && $new_metadata['height'] )
-				? sprintf( ' Full image %d×%d px.', (int) $new_metadata['width'], (int) $new_metadata['height'] )
+				? sprintf( ' Full image %dx%d px.', (int) $new_metadata['width'], (int) $new_metadata['height'] )
 				: '';
 			$lossless_note = ! empty( $summary['lossless'] ) ? sprintf( ' %d lossless.', (int) $summary['lossless'] ) : '';
 			$message     = sprintf(
@@ -1964,46 +2478,51 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				return $editor;
 			}
 
-			$q_floor = (int) end( $qualities );
+			$probe_files = array();
+			$q_floor     = (int) end( $qualities );
 
-			// Encode at the floor quality first - the smallest this rung can produce.
-			$floor_probe = $this->encode_probe( $editor, $q_floor, $long_edge );
+			try {
+				// Encode at the floor quality first - the smallest this rung can produce.
+				$floor_probe = $this->encode_probe( $editor, $q_floor, $long_edge, $probe_files );
 
-			if ( is_wp_error( $floor_probe ) ) {
-				return $floor_probe;
-			}
+				if ( is_wp_error( $floor_probe ) ) {
+					return $floor_probe;
+				}
 
-			$smallest = $this->smaller_probe( $smallest, $floor_probe );
-			$best     = $floor_probe;
-			$meets    = ( $floor_probe['size'] <= $limit_bytes );
+				$smallest = $this->smaller_probe( $smallest, $floor_probe );
+				$best     = $floor_probe;
+				$meets    = ( $floor_probe['size'] <= $limit_bytes );
 
-			// If the budget is reachable here, find the HIGHEST quality that still fits it.
-			if ( $meets ) {
-				foreach ( $qualities as $quality ) {
-					if ( $quality <= $q_floor ) {
-						break;
-					}
+				// If the budget is reachable here, find the HIGHEST quality that still fits it.
+				if ( $meets ) {
+					foreach ( $qualities as $quality ) {
+						if ( $quality <= $q_floor ) {
+							break;
+						}
 
-					$probe = $this->encode_probe( $editor, $quality, $long_edge );
+						$probe = $this->encode_probe( $editor, $quality, $long_edge, $probe_files );
 
-					if ( is_wp_error( $probe ) ) {
-						continue;
-					}
+						if ( is_wp_error( $probe ) ) {
+							continue;
+						}
 
-					$smallest = $this->smaller_probe( $smallest, $probe );
+						$smallest = $this->smaller_probe( $smallest, $probe );
 
-					if ( $probe['size'] <= $limit_bytes ) {
-						$best = $probe;
-						break;
+						if ( $probe['size'] <= $limit_bytes ) {
+							$best = $probe;
+							break;
+						}
 					}
 				}
-			}
 
-			return array(
-				'floor_size' => $floor_probe['size'],
-				'best'       => $best,
-				'meets'      => $meets,
-			);
+				return array(
+					'floor_size' => $floor_probe['size'],
+					'best'       => $best,
+					'meets'      => $meets,
+				);
+			} finally {
+				$this->delete_probe_files( $probe_files );
+			}
 		}
 
 		/**
@@ -2033,20 +2552,24 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		}
 
 		/**
-		 * Save the current editor image as WebP at the given quality to a throwaway file,
-		 * measure it, then delete it. Returns size and dimensions only.
+		 * Save the current editor image as WebP at the given quality to a throwaway file
+		 * and measure it. Probe deletion is deferred until the rung is complete because
+		 * WP_Image_Editor_Imagick mutates its internal file path to the last saved file.
 		 *
 		 * @param WP_Image_Editor $editor    Prepared (and possibly resized) editor.
 		 * @param int             $quality   WebP quality.
 		 * @param int             $long_edge Long edge this rung represents.
+		 * @param array           $probe_files Probe files to delete after the rung completes.
 		 * @return array|WP_Error
 		 */
-		private function encode_probe( $editor, $quality, $long_edge ) {
+		private function encode_probe( $editor, $quality, $long_edge, &$probe_files ) {
 			$saved = $this->encode_to( $editor, $quality, $this->temp_webp_path() );
 
 			if ( is_wp_error( $saved ) ) {
 				return $saved;
 			}
+
+			$probe_files[] = $saved['path'];
 
 			$probe = array(
 				'size'    => (int) $saved['filesize'],
@@ -2056,14 +2579,27 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				'long'    => (int) $long_edge,
 			);
 
-			wp_delete_file( $saved['path'] );
-
 			return $probe;
 		}
 
 		/**
+		 * Delete temporary probe files.
+		 *
+		 * @param array $probe_files Probe file paths.
+		 * @return void
+		 */
+		private function delete_probe_files( $probe_files ) {
+			foreach ( array_unique( array_filter( (array) $probe_files ) ) as $path ) {
+				if ( file_exists( $path ) ) {
+					wp_delete_file( $path );
+				}
+			}
+		}
+
+		/**
 		 * Set quality and save the current editor image as WebP to a destination path.
-		 * The editor image is not mutated, so the same editor can be saved repeatedly.
+		 * Some editor implementations update internal file metadata after saving; callers
+		 * that reuse an editor must keep probe files available until reuse is complete.
 		 *
 		 * @param WP_Image_Editor $editor      Prepared editor.
 		 * @param int             $quality     WebP quality.
@@ -2095,20 +2631,25 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		/**
 		 * Build a unique temporary WebP path for probing.
 		 *
-		 * Prefers the system temp dir, but falls back to the uploads directory when the temp dir
-		 * is not writable (some locked-down hosts), so probing never silently fails.
+		 * Prefers uploads because some Windows/PHP builds report the system temp dir as writable
+		 * while WordPress image validation cannot read the just-created probe path.
 		 *
 		 * @return string
 		 */
 		private function temp_webp_path() {
-			$dir = get_temp_dir();
+			$uploads = wp_upload_dir();
+			$dir     = '';
 
-			if ( ! wp_is_writable( $dir ) ) {
-				$uploads = wp_upload_dir();
+			if ( empty( $uploads['error'] ) && ! empty( $uploads['basedir'] ) && wp_is_writable( $uploads['basedir'] ) ) {
+				$dir = trailingslashit( $uploads['basedir'] ) . 'smart-webp-optimizer-temp';
 
-				if ( empty( $uploads['error'] ) && ! empty( $uploads['basedir'] ) && wp_is_writable( $uploads['basedir'] ) ) {
-					$dir = $uploads['basedir'];
+				if ( ! is_dir( $dir ) ) {
+					wp_mkdir_p( $dir );
 				}
+			}
+
+			if ( ! $dir || ! wp_is_writable( $dir ) ) {
+				$dir = get_temp_dir();
 			}
 
 			return wp_normalize_path( trailingslashit( $dir ) . uniqid( 'swo-probe-', true ) . '.webp' );
