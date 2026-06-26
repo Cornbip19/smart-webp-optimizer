@@ -109,9 +109,143 @@ if ( ! class_exists( 'SWO_GitHub_Updater' ) ) {
 			add_filter( 'upgrader_source_selection', array( $this, 'rename_source' ), 10, 4 );
 			add_action( 'upgrader_process_complete', array( $this, 'purge_cache' ), 10, 2 );
 
+			// WordPress 5.8+ routes plugins that declare a non-wordpress.org "Update URI" through
+			// this host-specific filter. Providing it here is a second, officially-sanctioned
+			// detection path alongside pre_set_site_transient_update_plugins.
+			add_filter( 'update_plugins_github.com', array( $this, 'update_uri_filter' ), 10, 4 );
+
+			// Manual "Check for updates" action: lets an admin force a real re-check that bypasses
+			// both this plugin's release cache and WordPress's update transient (essential on sites
+			// where wp-cron is disabled and the update would otherwise take hours to appear).
+			add_filter( 'plugin_action_links_' . $this->basename, array( $this, 'action_links' ) );
+			add_action( 'admin_post_swo_force_update_check', array( $this, 'handle_force_check' ) );
+			add_action( 'admin_notices', array( $this, 'maybe_admin_notice' ) );
+
 			if ( '' !== $this->token ) {
 				add_filter( 'http_request_args', array( $this, 'authorize_download' ), 10, 2 );
 			}
+		}
+
+		/**
+		 * Provide update data via the WordPress 5.8+ "update_plugins_{$hostname}" filter.
+		 *
+		 * @param array|false $update      Existing update payload (false if none).
+		 * @param array       $plugin_data Plugin headers.
+		 * @param string      $plugin_file Plugin basename being checked.
+		 * @param array       $locales     Requested locales.
+		 * @return array|false
+		 */
+		public function update_uri_filter( $update, $plugin_data, $plugin_file, $locales = array() ) {
+			if ( $plugin_file !== $this->basename ) {
+				return $update;
+			}
+
+			$release = $this->get_release();
+
+			if ( ! $release ) {
+				return $update;
+			}
+
+			$headers        = $this->plugin_headers();
+			$remote_version = $this->version_from_tag( $release->tag_name );
+
+			if ( ! version_compare( $remote_version, $headers['Version'], '>' ) ) {
+				return $update;
+			}
+
+			return array(
+				'id'           => $this->repo_url(),
+				'slug'         => $this->slug,
+				'plugin'       => $this->basename,
+				'version'      => $remote_version,
+				'url'          => $this->repo_url(),
+				'package'      => $this->package_url( $release ),
+				'requires'     => $headers['RequiresWP'],
+				'requires_php' => $headers['RequiresPHP'],
+				'tested'       => '',
+				'icons'        => array(),
+				'banners'      => array(),
+				'banners_rtl'  => array(),
+			);
+		}
+
+		/**
+		 * Add a "Check for updates" link to the plugin's row on the Plugins screen.
+		 *
+		 * @param array $links Existing action links.
+		 * @return array
+		 */
+		public function action_links( $links ) {
+			if ( ! current_user_can( 'update_plugins' ) ) {
+				return $links;
+			}
+
+			$url = wp_nonce_url(
+				admin_url( 'admin-post.php?action=swo_force_update_check' ),
+				'swo_force_update_check'
+			);
+
+			$links[] = '<a href="' . esc_url( $url ) . '">' . esc_html__( 'Check for updates', 'smart-webp-optimizer' ) . '</a>';
+
+			return $links;
+		}
+
+		/**
+		 * Handle the manual update check: clear caches and force WordPress to re-check now.
+		 *
+		 * @return void
+		 */
+		public function handle_force_check() {
+			if ( ! current_user_can( 'update_plugins' ) ) {
+				wp_die( esc_html__( 'You are not allowed to check for plugin updates.', 'smart-webp-optimizer' ) );
+			}
+
+			check_admin_referer( 'swo_force_update_check' );
+
+			// Clear this plugin's cached GitHub response and WordPress's plugin-update transient,
+			// then run a fresh check so the result is ready on the next screen.
+			delete_transient( $this->cache_key );
+			$this->release = null;
+			delete_site_transient( 'update_plugins' );
+
+			if ( function_exists( 'wp_update_plugins' ) ) {
+				wp_update_plugins();
+			}
+
+			wp_safe_redirect( add_query_arg( 'swo_update_checked', '1', self_admin_url( 'plugins.php' ) ) );
+			exit;
+		}
+
+		/**
+		 * Show a one-time notice after a manual update check.
+		 *
+		 * @return void
+		 */
+		public function maybe_admin_notice() {
+			if ( empty( $_GET['swo_update_checked'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+				return;
+			}
+
+			if ( ! current_user_can( 'update_plugins' ) || ! function_exists( 'get_current_screen' ) ) {
+				return;
+			}
+
+			$screen = get_current_screen();
+
+			if ( ! $screen || 'plugins' !== $screen->id ) {
+				return;
+			}
+
+			$transient = get_site_transient( 'update_plugins' );
+			$has_update = is_object( $transient ) && isset( $transient->response[ $this->basename ] );
+
+			printf(
+				'<div class="notice notice-%1$s is-dismissible"><p>%2$s</p></div>',
+				$has_update ? 'warning' : 'success',
+				$has_update
+					? esc_html__( 'Smart WebP Optimizer: a new version is available — use the Update link below.', 'smart-webp-optimizer' )
+					: esc_html__( 'Smart WebP Optimizer is up to date.', 'smart-webp-optimizer' )
+			);
 		}
 
 		/**

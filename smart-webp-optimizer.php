@@ -3,7 +3,7 @@
  * Plugin Name: Smart WebP Optimizer
  * Plugin URI: https://github.com/Cornbip19/smart-webp-optimizer
  * Description: Converts Media Library images to WebP, targets small file sizes without changing image dimensions by default, serves WebP on the front end automatically, and fills missing alt text.
- * Version: 1.3.0
+ * Version: 1.3.1
  * Author: Cornbip19
  * Author URI: https://github.com/Cornbip19
  * License: GPL-2.0-or-later
@@ -33,7 +33,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 	 */
 	final class SWO_Smart_WebP_Optimizer {
 		// Keep in sync with the "Version" header above when shipping a release.
-		const VERSION              = '1.3.0';
+		const VERSION              = '1.3.1';
 		const OPTION_SETTINGS      = 'swo_settings';
 		const OPTION_QUEUE         = 'swo_queue';
 		const OPTION_LOG           = 'swo_log';

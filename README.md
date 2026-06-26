@@ -70,6 +70,11 @@ Private release assets are downloaded through the GitHub API asset endpoint with
 
 ## Changelog
 
+### 1.3.1
+- Updater reliability: added a **“Check for updates”** link on the Plugins screen that clears the plugin's release cache and WordPress's update transient and forces an immediate re-check — so the Update button appears right away instead of waiting for the cache to expire (important on sites with wp-cron disabled).
+- Added the WordPress 5.8+ `update_plugins_github.com` detection path alongside the existing transient injection, for maximum compatibility.
+- A confirmation notice reports whether an update was found. No changes to image handling or site data.
+
 ### 1.3.0
 - **Serve WebP on the front end automatically.** Image URLs already used in pages, widgets, and page builders (Elementor, Divi, Beaver, etc.) are rewritten to their WebP versions at output time — no need to re-insert images page by page. Works across all editors/builders because it operates on the rendered HTML, touches no database rows, and is reversible (rollback stops serving WebP). On/by default; an optional setting still rewrites the database permanently for the standard editors.
 - A one-time migration builds the delivery map from images converted before this version, so existing conversions benefit immediately after updating.
