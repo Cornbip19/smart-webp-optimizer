@@ -28,6 +28,8 @@
 		resume: document.getElementById('swo-resume'),
 		rollback: document.getElementById('swo-rollback'),
 		refresh: document.getElementById('swo-refresh'),
+		filesystemStatus: document.getElementById('swo-filesystem-status'),
+		filesystemRefresh: document.getElementById('swo-filesystem-refresh'),
 		tabs: Array.prototype.slice.call(document.querySelectorAll('.swo-tab')),
 		panels: Array.prototype.slice.call(document.querySelectorAll('.swo-tabpanel'))
 	};
@@ -115,7 +117,7 @@
 
 	function setBusy(isBusy) {
 		state.busy = isBusy;
-		[els.scan, els.process, els.pause, els.resume, els.rollback, els.refresh].forEach(function (button) {
+		[els.scan, els.process, els.pause, els.resume, els.rollback, els.refresh, els.filesystemRefresh].forEach(function (button) {
 			if (button) {
 				button.disabled = isBusy;
 			}
@@ -250,6 +252,53 @@
 		}).join('');
 	}
 
+	function renderFilesystemStatus(status) {
+		if (!els.filesystemStatus || !status) {
+			return;
+		}
+
+		var ok = Boolean(status.ok);
+		var issues = Array.isArray(status.issues) ? status.issues : [];
+		var pluginDir = status.plugin_dir || {};
+		var tempDir = status.upload_temp || {};
+		var tracked = status.tracked_webp || {};
+		var unexpected = Array.isArray(status.unexpected_entries) ? status.unexpected_entries : [];
+		var development = Array.isArray(status.development_entries) ? status.development_entries : [];
+		var lastReport = status.last_report || {};
+		var html = '';
+
+		html += '<div class="swo-fs-box ' + (ok ? 'is-ok' : 'is-warning') + '">';
+		html += '<p class="swo-fs-heading"><strong>' + (ok ? 'Ready for WordPress deletion' : 'Needs attention before deletion') + '</strong></p>';
+
+		if (issues.length) {
+			html += '<ul class="swo-fs-issues">' + issues.map(function (issue) {
+				return '<li>' + escapeHtml(issue) + '</li>';
+			}).join('') + '</ul>';
+		}
+
+		html += '<dl class="swo-fs-details">';
+		html += '<dt>Filesystem method</dt><dd>' + escapeHtml(status.filesystem_method || 'unknown') + '</dd>';
+		html += '<dt>Plugin directory</dt><dd>' + escapeHtml(pluginDir.display || 'smart-webp-optimizer') + ' ' + (pluginDir.writable ? '(writable)' : '(not writable)') + '</dd>';
+		html += '<dt>Upload temp files</dt><dd>' + number(tempDir.file_count || 0) + ' file(s)</dd>';
+		html += '<dt>Tracked WebP files</dt><dd>' + number(tracked.existing || 0) + ' existing / ' + number(tracked.total || 0) + ' tracked</dd>';
+		html += '</dl>';
+
+		if (unexpected.length) {
+			html += '<p class="description"><strong>Unexpected plugin-directory entries:</strong> ' + escapeHtml(unexpected.slice(0, 8).join(', ')) + '</p>';
+		}
+
+		if (development.length) {
+			html += '<p class="description"><strong>Development entries present locally:</strong> ' + escapeHtml(development.join(', ')) + '</p>';
+		}
+
+		if (lastReport.failure_count) {
+			html += '<p class="description"><strong>Last uninstall report:</strong> ' + number(lastReport.failure_count) + ' failure(s) recorded.</p>';
+		}
+
+		html += '</div>';
+		els.filesystemStatus.innerHTML = html;
+	}
+
 	var TIER_LABEL = {
 		target: '<= target',
 		within_max: 'within max',
@@ -345,6 +394,23 @@
 
 	function refreshStatus() {
 		return request('/status').then(renderStatus);
+	}
+
+	function refreshFilesystemStatus() {
+		if (!els.filesystemStatus) {
+			return Promise.resolve();
+		}
+
+		els.filesystemStatus.classList.add('is-loading');
+
+		return request('/filesystem-status')
+			.then(function (status) {
+				renderFilesystemStatus(status);
+				return status;
+			})
+			.finally(function () {
+				els.filesystemStatus.classList.remove('is-loading');
+			});
 	}
 
 	/* ---------- actions ---------- */
@@ -493,6 +559,21 @@
 		els.refresh.addEventListener('click', function () {
 			setBusy(true);
 			refreshStatus()
+				.catch(function (error) { setMessage(error.message, true); })
+				.finally(function () { setBusy(false); });
+		});
+	}
+	if (els.filesystemRefresh) {
+		els.filesystemRefresh.addEventListener('click', function () {
+			setBusy(true);
+			refreshFilesystemStatus()
+				.then(function (status) {
+					if (status && status.ok) {
+						setMessage('Deletion readiness check passed.');
+					} else {
+						setMessage('Deletion readiness needs attention. Review the settings panel details.', true);
+					}
+				})
 				.catch(function (error) { setMessage(error.message, true); })
 				.finally(function () { setBusy(false); });
 		});

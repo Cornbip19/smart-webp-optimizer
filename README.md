@@ -44,8 +44,23 @@ The **Also rewrite image URLs permanently in post/page content** option is now a
 Find it under **Media > Image Optimizer**:
 
 - **Dashboard** - live stats, a one-click **Scan > Optimize** flow, a streaming results feed, pause/resume, and rollback.
-- **Settings** - size budget, minimum quality, resizing limits, and automation.
+- **Settings** - size budget, minimum quality, resizing limits, automation, uninstall cleanup controls, and deletion-readiness diagnostics.
 - **Activity Log** - a record of recent runs.
+
+## Uninstall and deletion safety
+
+The plugin never writes runtime data inside its own plugin directory. Temporary probe files live under `wp-content/uploads/smart-webp-optimizer-temp`, generated WebP files live beside the original uploads, and plugin-created files are chmod-normalized with WordPress file/dir modes where possible.
+
+Uninstall defaults are conservative:
+
+- Keep optimized WebP files after uninstall: on.
+- Delete plugin cache and updater transients: on.
+- Delete logs and temporary probe files: on.
+- Delete plugin settings and optimization history: off.
+
+If you turn off **Keep optimized WebP files after uninstall**, uninstall first restores original attachment metadata, MIME types, and tracked content replacements, then deletes only tracked `-swo*.webp` files inside uploads. Original uploaded media is never deleted.
+
+The **Deletion readiness** panel checks plugin-directory writability, unexpected runtime/development files, upload temp status, tracked WebP cleanup data, and WordPress filesystem method. Failed cleanup paths are logged to the PHP error log and stored in `swo_uninstall_report` for admin review.
 
 ## Updates (handled through GitHub)
 
@@ -81,6 +96,7 @@ Private release assets are downloaded through the GitHub API asset endpoint with
 - Front-end delivery: fallback-preserving `<picture>` WebP sources for images, fallback-preserving `image-set()` support for inline backgrounds, reverse WebP-to-original mapping for legacy content, and original URLs retained as fallback.
 - Settings: new schema marker and safer new-install default for permanent content replacement while preserving explicit legacy settings.
 - Optimization reliability: probe files prefer an uploads temp directory, URL maps only record verified WebP files, and updater payloads include both `version` and `new_version` where appropriate.
+- Uninstall hardening: safe cleanup settings, upload-temp cleanup, generated-file permission normalization, deletion-readiness diagnostics, and path-level cleanup failure reports.
 
 ### 1.3.1
 - Updater reliability: added a **Check for updates** link on the Plugins screen that clears the plugin release cache and WordPress update transient and forces an immediate re-check.

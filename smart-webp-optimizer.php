@@ -27,6 +27,12 @@ if ( is_readable( $swo_updater_file ) ) {
 }
 unset( $swo_updater_file );
 
+$swo_uninstall_cleaner_file = plugin_dir_path( __FILE__ ) . 'includes/class-swo-uninstall-cleaner.php';
+if ( is_readable( $swo_uninstall_cleaner_file ) ) {
+	require_once $swo_uninstall_cleaner_file;
+}
+unset( $swo_uninstall_cleaner_file );
+
 if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 	/**
 	 * Main plugin controller.
@@ -34,13 +40,14 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 	final class SWO_Smart_WebP_Optimizer {
 		// Keep in sync with the "Version" header above when shipping a release.
 		const VERSION              = '1.3.2';
-		const SETTINGS_SCHEMA      = 2;
+		const SETTINGS_SCHEMA      = 3;
 		const OPTION_SETTINGS      = 'swo_settings';
 		const OPTION_QUEUE         = 'swo_queue';
 		const OPTION_LOG           = 'swo_log';
 		const OPTION_PAUSED        = 'swo_paused';
 		const OPTION_URL_MAP       = 'swo_url_map';
 		const OPTION_MAP_BUILT     = 'swo_url_map_built';
+		const OPTION_UNINSTALL_REPORT = 'swo_uninstall_report';
 		const META_STATUS          = '_swo_status';
 		const META_ORIGINAL_DATA   = '_swo_original_data';
 		const META_RESULT          = '_swo_result';
@@ -178,6 +185,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			add_action( 'admin_init', array( $this, 'register_settings' ) );
 			add_action( 'admin_init', array( $this, 'maybe_build_url_map' ) );
 			add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_admin_assets' ) );
+			add_action( 'admin_post_swo_clear_uninstall_report', array( $this, 'handle_clear_uninstall_report' ) );
 			add_action( 'rest_api_init', array( $this, 'register_rest_routes' ) );
 			add_filter( 'wp_generate_attachment_metadata', array( $this, 'maybe_optimize_upload' ), 20, 3 );
 			add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), array( $this, 'plugin_action_links' ) );
@@ -902,7 +910,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		 * @return array
 		 */
 		public static function default_settings() {
-			return array(
+			$settings = array(
 				'settings_version'         => self::SETTINGS_SCHEMA,
 				'target_kb'                => 75,
 				'max_kb'                   => 200,
@@ -923,6 +931,12 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				'replace_post_content'     => false,
 				'keep_originals'           => true,
 			);
+
+			if ( class_exists( 'SWO_Uninstall_Cleaner' ) ) {
+				$settings = array_merge( $settings, SWO_Uninstall_Cleaner::default_cleanup_settings() );
+			}
+
+			return $settings;
 		}
 
 		/**
@@ -954,6 +968,11 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			$settings['serve_webp_frontend']      = ! empty( $settings['serve_webp_frontend'] );
 			$settings['replace_post_content']     = (bool) $settings['replace_post_content'];
 			$settings['keep_originals']           = true;
+
+			if ( class_exists( 'SWO_Uninstall_Cleaner' ) ) {
+				$cleanup_settings = SWO_Uninstall_Cleaner::normalize_cleanup_settings( $settings );
+				$settings         = array_merge( $settings, $cleanup_settings );
+			}
 
 			if ( $needs_migration ) {
 				update_option( self::OPTION_SETTINGS, $settings, false );
@@ -998,7 +1017,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			$target_kb     = min( 2048, max( 1, absint( $input['target_kb'] ?? $defaults['target_kb'] ) ) );
 			$min_dimension = min( 8192, max( self::ABS_MIN_DIMENSION, absint( $input['min_dimension'] ?? $defaults['min_dimension'] ) ) );
 
-			return array(
+			$settings = array(
 				'settings_version'         => self::SETTINGS_SCHEMA,
 				'target_kb'                => $target_kb,
 				'max_kb'                   => min( 4096, max( $target_kb, absint( $input['max_kb'] ?? $defaults['max_kb'] ) ) ),
@@ -1014,6 +1033,20 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				'replace_post_content'     => ! empty( $input['replace_post_content'] ),
 				'keep_originals'           => true,
 			);
+
+			if ( class_exists( 'SWO_Uninstall_Cleaner' ) ) {
+				$settings = array_merge(
+					$settings,
+					array(
+						'uninstall_keep_webp'               => ! empty( $input['uninstall_keep_webp'] ),
+						'uninstall_delete_cache'            => ! empty( $input['uninstall_delete_cache'] ),
+						'uninstall_delete_logs_temp'        => ! empty( $input['uninstall_delete_logs_temp'] ),
+						'uninstall_delete_settings_history' => ! empty( $input['uninstall_delete_settings_history'] ),
+					)
+				);
+			}
+
+			return $settings;
 		}
 
 		/**
@@ -1044,6 +1077,23 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			array_unshift( $links, '<a href="' . esc_url( $url ) . '">' . esc_html__( 'Settings', 'smart-webp-optimizer' ) . '</a>' );
 
 			return $links;
+		}
+
+		/**
+		 * Clear the stored uninstall report.
+		 *
+		 * @return void
+		 */
+		public function handle_clear_uninstall_report() {
+			if ( ! current_user_can( 'manage_options' ) ) {
+				wp_die( esc_html__( 'You are not allowed to clear this report.', 'smart-webp-optimizer' ) );
+			}
+
+			check_admin_referer( 'swo_clear_uninstall_report' );
+			delete_option( self::OPTION_UNINSTALL_REPORT );
+
+			wp_safe_redirect( admin_url( 'upload.php?page=smart-webp-optimizer&tab=settings&swo_report_cleared=1' ) );
+			exit;
 		}
 
 		/**
@@ -1130,6 +1180,11 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 
 			$settings = $this->get_settings();
 			$opt      = esc_attr( self::OPTION_SETTINGS );
+			$filesystem_status = class_exists( 'SWO_Uninstall_Cleaner' ) ? SWO_Uninstall_Cleaner::filesystem_status( __FILE__ ) : array(
+				'ok'     => false,
+				'issues' => array( __( 'Uninstall cleaner is unavailable.', 'smart-webp-optimizer' ) ),
+			);
+			$uninstall_report = get_option( self::OPTION_UNINSTALL_REPORT, array() );
 			?>
 			<div class="wrap swo-app">
 				<header class="swo-topbar">
@@ -1142,6 +1197,21 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 					</div>
 					<span class="swo-status-pill" id="swo-paused-state"><?php esc_html_e( 'Loading...', 'smart-webp-optimizer' ); ?></span>
 				</header>
+
+				<?php if ( empty( $filesystem_status['ok'] ) && ! empty( $filesystem_status['issues'] ) ) : ?>
+					<div class="swo-notice swo-notice-warning" role="alert">
+						<strong><?php esc_html_e( 'Deletion readiness needs attention.', 'smart-webp-optimizer' ); ?></strong>
+						<p><?php esc_html_e( 'The plugin found filesystem conditions that can prevent WordPress from deleting the plugin directory on some hosts. Review the Uninstall cleanup settings below.', 'smart-webp-optimizer' ); ?></p>
+					</div>
+				<?php endif; ?>
+
+				<?php if ( is_array( $uninstall_report ) && ! empty( $uninstall_report['failures'] ) ) : ?>
+					<div class="swo-notice swo-notice-error" role="alert">
+						<strong><?php esc_html_e( 'Previous uninstall cleanup recorded failures.', 'smart-webp-optimizer' ); ?></strong>
+						<p><?php esc_html_e( 'The plugin saved the failed paths so you can inspect permissions before trying deletion again.', 'smart-webp-optimizer' ); ?></p>
+						<p><a class="button" href="<?php echo esc_url( wp_nonce_url( admin_url( 'admin-post.php?action=swo_clear_uninstall_report' ), 'swo_clear_uninstall_report' ) ); ?>"><?php esc_html_e( 'Clear uninstall report', 'smart-webp-optimizer' ); ?></a></p>
+					</div>
+				<?php endif; ?>
 
 				<?php if ( ! $this->webp_supported() ) : ?>
 					<div class="swo-notice swo-notice-error" role="alert">
@@ -1263,6 +1333,28 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 								<label class="swo-toggle"><input name="<?php echo $opt; ?>[replace_post_content]" type="checkbox" value="1" <?php checked( $settings['replace_post_content'] ); ?> /><span><?php esc_html_e( 'Also rewrite image URLs permanently in post/page content (Classic & Block editor)', 'smart-webp-optimizer' ); ?></span></label>
 								<label class="swo-toggle is-locked"><input type="checkbox" value="1" checked disabled /><span><?php esc_html_e( 'Keep originals for rollback (always on)', 'smart-webp-optimizer' ); ?></span></label>
 							</div>
+
+							<div class="swo-card">
+								<h3><?php esc_html_e( 'Uninstall cleanup', 'smart-webp-optimizer' ); ?></h3>
+								<p class="swo-card-hint"><?php esc_html_e( 'These settings control what uninstall.php removes when WordPress deletes the plugin. Defaults are conservative to protect live media.', 'smart-webp-optimizer' ); ?></p>
+
+								<label class="swo-toggle"><input name="<?php echo $opt; ?>[uninstall_keep_webp]" type="checkbox" value="1" <?php checked( $settings['uninstall_keep_webp'] ); ?> /><span><?php esc_html_e( 'Keep optimized WebP files after uninstall (safest)', 'smart-webp-optimizer' ); ?></span></label>
+								<label class="swo-toggle"><input name="<?php echo $opt; ?>[uninstall_delete_cache]" type="checkbox" value="1" <?php checked( $settings['uninstall_delete_cache'] ); ?> /><span><?php esc_html_e( 'Delete plugin cache and update-check transients on uninstall', 'smart-webp-optimizer' ); ?></span></label>
+								<label class="swo-toggle"><input name="<?php echo $opt; ?>[uninstall_delete_logs_temp]" type="checkbox" value="1" <?php checked( $settings['uninstall_delete_logs_temp'] ); ?> /><span><?php esc_html_e( 'Delete logs and temporary probe files on uninstall', 'smart-webp-optimizer' ); ?></span></label>
+								<label class="swo-toggle"><input name="<?php echo $opt; ?>[uninstall_delete_settings_history]" type="checkbox" value="1" <?php checked( $settings['uninstall_delete_settings_history'] ); ?> /><span><?php esc_html_e( 'Delete plugin settings and optimization history on uninstall', 'smart-webp-optimizer' ); ?></span></label>
+								<p class="description"><?php esc_html_e( 'If WebP files are not kept, uninstall first restores original attachment metadata and deletes only Smart WebP files tracked in uploads.', 'smart-webp-optimizer' ); ?></p>
+							</div>
+
+							<div class="swo-card">
+								<div class="swo-card-heading-row">
+									<h3><?php esc_html_e( 'Deletion readiness', 'smart-webp-optimizer' ); ?></h3>
+									<button type="button" class="button" id="swo-filesystem-refresh"><?php esc_html_e( 'Check now', 'smart-webp-optimizer' ); ?></button>
+								</div>
+								<p class="swo-card-hint"><?php esc_html_e( 'Checks for plugin-directory files, permissions, upload temp files, and tracked WebP cleanup data that can affect WordPress deletion.', 'smart-webp-optimizer' ); ?></p>
+								<div id="swo-filesystem-status" class="swo-filesystem-status">
+									<?php echo $this->filesystem_status_html( $filesystem_status ); ?>
+								</div>
+							</div>
 						</div>
 
 						<?php submit_button( __( 'Save Settings', 'smart-webp-optimizer' ) ); ?>
@@ -1280,6 +1372,62 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				</section>
 			</div>
 			<?php
+		}
+
+		/**
+		 * Render filesystem diagnostic status.
+		 *
+		 * @param array $status Filesystem status.
+		 * @return string
+		 */
+		private function filesystem_status_html( $status ) {
+			$status = is_array( $status ) ? $status : array();
+			$ok     = ! empty( $status['ok'] );
+			$issues = isset( $status['issues'] ) && is_array( $status['issues'] ) ? $status['issues'] : array();
+			$tracked = isset( $status['tracked_webp'] ) && is_array( $status['tracked_webp'] ) ? $status['tracked_webp'] : array();
+			$plugin_dir = isset( $status['plugin_dir'] ) && is_array( $status['plugin_dir'] ) ? $status['plugin_dir'] : array();
+			$temp_dir = isset( $status['upload_temp'] ) && is_array( $status['upload_temp'] ) ? $status['upload_temp'] : array();
+
+			ob_start();
+			?>
+			<div class="swo-fs-box <?php echo $ok ? 'is-ok' : 'is-warning'; ?>">
+				<p class="swo-fs-heading">
+					<strong><?php echo esc_html( $ok ? __( 'Ready for WordPress deletion', 'smart-webp-optimizer' ) : __( 'Needs attention before deletion', 'smart-webp-optimizer' ) ); ?></strong>
+				</p>
+
+				<?php if ( $issues ) : ?>
+					<ul class="swo-fs-issues">
+						<?php foreach ( $issues as $issue ) : ?>
+							<li><?php echo esc_html( $issue ); ?></li>
+						<?php endforeach; ?>
+					</ul>
+				<?php endif; ?>
+
+				<dl class="swo-fs-details">
+					<dt><?php esc_html_e( 'Filesystem method', 'smart-webp-optimizer' ); ?></dt>
+					<dd><?php echo esc_html( $status['filesystem_method'] ?? 'unknown' ); ?></dd>
+
+					<dt><?php esc_html_e( 'Plugin directory', 'smart-webp-optimizer' ); ?></dt>
+					<dd><?php echo esc_html( $plugin_dir['display'] ?? 'smart-webp-optimizer' ); ?> <?php echo ! empty( $plugin_dir['writable'] ) ? esc_html__( '(writable)', 'smart-webp-optimizer' ) : esc_html__( '(not writable)', 'smart-webp-optimizer' ); ?></dd>
+
+					<dt><?php esc_html_e( 'Upload temp files', 'smart-webp-optimizer' ); ?></dt>
+					<dd><?php echo esc_html( sprintf( '%d file(s)', (int) ( $temp_dir['file_count'] ?? 0 ) ) ); ?></dd>
+
+					<dt><?php esc_html_e( 'Tracked WebP files', 'smart-webp-optimizer' ); ?></dt>
+					<dd><?php echo esc_html( sprintf( '%d existing / %d tracked', (int) ( $tracked['existing'] ?? 0 ), (int) ( $tracked['total'] ?? 0 ) ) ); ?></dd>
+				</dl>
+
+				<?php if ( ! empty( $status['unexpected_entries'] ) && is_array( $status['unexpected_entries'] ) ) : ?>
+					<p class="description"><?php esc_html_e( 'Unexpected plugin-directory entries:', 'smart-webp-optimizer' ); ?> <?php echo esc_html( implode( ', ', array_slice( $status['unexpected_entries'], 0, 8 ) ) ); ?></p>
+				<?php endif; ?>
+
+				<?php if ( ! empty( $status['development_entries'] ) && is_array( $status['development_entries'] ) ) : ?>
+					<p class="description"><?php esc_html_e( 'Development entries present locally:', 'smart-webp-optimizer' ); ?> <?php echo esc_html( implode( ', ', array_unique( $status['development_entries'] ) ) ); ?></p>
+				<?php endif; ?>
+			</div>
+			<?php
+
+			return ob_get_clean();
 		}
 
 		/**
@@ -1365,6 +1513,16 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 					),
 				)
 			);
+
+			register_rest_route(
+				self::REST_NAMESPACE,
+				'/filesystem-status',
+				array(
+					'methods'             => WP_REST_Server::READABLE,
+					'callback'            => array( $this, 'rest_filesystem_status' ),
+					'permission_callback' => array( $this, 'rest_permission' ),
+				)
+			);
 		}
 
 		/**
@@ -1383,6 +1541,30 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 		 */
 		public function rest_status() {
 			return rest_ensure_response( $this->get_status_payload() );
+		}
+
+		/**
+		 * REST filesystem diagnostics endpoint.
+		 *
+		 * @return WP_REST_Response
+		 */
+		public function rest_filesystem_status() {
+			if ( ! class_exists( 'SWO_Uninstall_Cleaner' ) ) {
+				return rest_ensure_response(
+					array(
+						'ok'     => false,
+						'issues' => array( 'Uninstall cleaner is unavailable.' ),
+					)
+				);
+			}
+
+			$status = SWO_Uninstall_Cleaner::filesystem_status( __FILE__ );
+
+			if ( empty( $status['ok'] ) ) {
+				$this->log_filesystem_status_issues( $status );
+			}
+
+			return rest_ensure_response( $status );
 		}
 
 		/**
@@ -2139,6 +2321,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 					return new WP_Error( 'swo_lossless_move_failed', 'Could not write the lossless WebP file.' );
 				}
 
+				$this->normalize_generated_path_permissions( $target_path, false );
 				wp_delete_file( $lossless_temp );
 				$lossless_temp = '';
 
@@ -2311,6 +2494,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			}
 
 			clearstatcache( true, $destination );
+			$this->normalize_generated_path_permissions( $destination, false );
 
 			return array(
 				'path'     => $destination,
@@ -2380,6 +2564,7 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			}
 
 			clearstatcache( true, $destination );
+			$this->normalize_generated_path_permissions( $destination, false );
 
 			return array(
 				'path'     => $destination,
@@ -2622,10 +2807,36 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 			}
 
 			clearstatcache( true, $path );
+			$this->normalize_generated_path_permissions( $path, false );
 			$saved['path']     = $path;
 			$saved['filesize'] = isset( $saved['filesize'] ) ? (int) $saved['filesize'] : ( file_exists( $path ) ? (int) filesize( $path ) : 0 );
 
 			return $saved;
+		}
+
+		/**
+		 * Normalize permissions for files and directories created by this plugin.
+		 *
+		 * @param string    $path   File or directory path.
+		 * @param bool|null $is_dir Whether the path is a directory. Null detects from disk.
+		 * @return void
+		 */
+		private function normalize_generated_path_permissions( $path, $is_dir = null ) {
+			if ( ! $path || ! file_exists( $path ) ) {
+				return;
+			}
+
+			if ( null === $is_dir ) {
+				$is_dir = is_dir( $path );
+			}
+
+			if ( $is_dir ) {
+				$mode = defined( 'FS_CHMOD_DIR' ) ? FS_CHMOD_DIR : 0755;
+			} else {
+				$mode = defined( 'FS_CHMOD_FILE' ) ? FS_CHMOD_FILE : 0644;
+			}
+
+			@chmod( $path, $mode ); // phpcs:ignore WordPress.PHP.NoSilentErrors.Discouraged
 		}
 
 		/**
@@ -2646,6 +2857,8 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 				if ( ! is_dir( $dir ) ) {
 					wp_mkdir_p( $dir );
 				}
+
+				$this->normalize_generated_path_permissions( $dir, true );
 			}
 
 			if ( ! $dir || ! wp_is_writable( $dir ) ) {
@@ -3269,6 +3482,27 @@ if ( ! class_exists( 'SWO_Smart_WebP_Optimizer' ) ) {
 
 			$logs = array_slice( $logs, 0, 100 );
 			update_option( self::OPTION_LOG, $logs, false );
+		}
+
+		/**
+		 * Log filesystem diagnostic issues with path details.
+		 *
+		 * @param array $status Filesystem status.
+		 * @return void
+		 */
+		private function log_filesystem_status_issues( $status ) {
+			$issues = isset( $status['issues'] ) && is_array( $status['issues'] ) ? $status['issues'] : array();
+
+			foreach ( $issues as $issue ) {
+				$this->add_log( 'Deletion readiness: ' . $issue, 'warning' );
+				error_log( 'Smart WebP Optimizer deletion readiness: ' . $issue ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+			}
+
+			if ( ! empty( $status['unwritable_entries'] ) && is_array( $status['unwritable_entries'] ) ) {
+				foreach ( array_slice( $status['unwritable_entries'], 0, 20 ) as $entry ) {
+					error_log( 'Smart WebP Optimizer unwritable plugin entry: ' . $entry ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+				}
+			}
 		}
 
 		/**
