@@ -1,14 +1,7 @@
 (function () {
 	'use strict';
 
-	var data = window.SWOData;
-
-	if (!data || !data.restUrl) {
-		return;
-	}
-
-	var root = data.restUrl.replace(/\/$/, '');
-	var nonce = data.nonce;
+	var data = window.SWOData || {};
 
 	var state = {
 		busy: false,
@@ -35,9 +28,19 @@
 		resume: document.getElementById('swo-resume'),
 		rollback: document.getElementById('swo-rollback'),
 		refresh: document.getElementById('swo-refresh'),
+		filesystemStatus: document.getElementById('swo-filesystem-status'),
+		filesystemRefresh: document.getElementById('swo-filesystem-refresh'),
 		tabs: Array.prototype.slice.call(document.querySelectorAll('.swo-tab')),
 		panels: Array.prototype.slice.call(document.querySelectorAll('.swo-tabpanel'))
 	};
+
+	if (!data.restUrl) {
+		showLoadError(data.strings && data.strings.loadingFailed ? data.strings.loadingFailed : 'The optimizer UI could not load.');
+		return;
+	}
+
+	var root = data.restUrl.replace(/\/$/, '');
+	var nonce = data.nonce || '';
 
 	/* ---------- helpers ---------- */
 
@@ -75,10 +78,21 @@
 		}
 
 		return fetch(root + path, options).then(function (response) {
-			return response.json().then(function (payload) {
+			return response.text().then(function (text) {
+				var payload = {};
+
+				if (text) {
+					try {
+						payload = JSON.parse(text);
+					} catch (e) {
+						throw new Error('Invalid optimizer response. Check WordPress debug logs for PHP output.');
+					}
+				}
+
 				if (!response.ok) {
 					throw new Error(payload && payload.message ? payload.message : 'Request failed.');
 				}
+
 				return payload;
 			});
 		});
@@ -92,9 +106,18 @@
 		els.message.classList.toggle('swo-error', Boolean(isError));
 	}
 
+	function showLoadError(message) {
+		setMessage(message, true);
+
+		if (els.paused) {
+			els.paused.textContent = 'UI error';
+			els.paused.classList.add('is-paused');
+		}
+	}
+
 	function setBusy(isBusy) {
 		state.busy = isBusy;
-		[els.scan, els.process, els.pause, els.resume, els.rollback, els.refresh].forEach(function (button) {
+		[els.scan, els.process, els.pause, els.resume, els.rollback, els.refresh, els.filesystemRefresh].forEach(function (button) {
 			if (button) {
 				button.disabled = isBusy;
 			}
@@ -170,7 +193,7 @@
 			if (data.paused) {
 				els.paused.textContent = 'Paused';
 			} else if (state.processing || state.rollingBack) {
-				els.paused.textContent = 'Working…';
+				els.paused.textContent = 'Working...';
 			} else {
 				els.paused.textContent = 'Ready';
 			}
@@ -203,9 +226,9 @@
 		}
 		if (els.progressLabel && !(els.progress && els.progress.classList.contains('is-indeterminate'))) {
 			if (queued > 0) {
-				els.progressLabel.textContent = number(completed) + ' / ' + number(total) + ' • ' + percent + '%';
+				els.progressLabel.textContent = number(completed) + ' / ' + number(total) + ' - ' + percent + '%';
 			} else if (completed > 0) {
-				els.progressLabel.textContent = 'Complete • ' + percent + '%';
+				els.progressLabel.textContent = 'Complete - ' + percent + '%';
 			} else {
 				els.progressLabel.textContent = 'Idle';
 			}
@@ -229,8 +252,55 @@
 		}).join('');
 	}
 
+	function renderFilesystemStatus(status) {
+		if (!els.filesystemStatus || !status) {
+			return;
+		}
+
+		var ok = Boolean(status.ok);
+		var issues = Array.isArray(status.issues) ? status.issues : [];
+		var pluginDir = status.plugin_dir || {};
+		var tempDir = status.upload_temp || {};
+		var tracked = status.tracked_webp || {};
+		var unexpected = Array.isArray(status.unexpected_entries) ? status.unexpected_entries : [];
+		var development = Array.isArray(status.development_entries) ? status.development_entries : [];
+		var lastReport = status.last_report || {};
+		var html = '';
+
+		html += '<div class="swo-fs-box ' + (ok ? 'is-ok' : 'is-warning') + '">';
+		html += '<p class="swo-fs-heading"><strong>' + (ok ? 'Ready for WordPress deletion' : 'Needs attention before deletion') + '</strong></p>';
+
+		if (issues.length) {
+			html += '<ul class="swo-fs-issues">' + issues.map(function (issue) {
+				return '<li>' + escapeHtml(issue) + '</li>';
+			}).join('') + '</ul>';
+		}
+
+		html += '<dl class="swo-fs-details">';
+		html += '<dt>Filesystem method</dt><dd>' + escapeHtml(status.filesystem_method || 'unknown') + '</dd>';
+		html += '<dt>Plugin directory</dt><dd>' + escapeHtml(pluginDir.display || 'smart-webp-optimizer') + ' ' + (pluginDir.writable ? '(writable)' : '(not writable)') + '</dd>';
+		html += '<dt>Upload temp files</dt><dd>' + number(tempDir.file_count || 0) + ' file(s)</dd>';
+		html += '<dt>Tracked WebP files</dt><dd>' + number(tracked.existing || 0) + ' existing / ' + number(tracked.total || 0) + ' tracked</dd>';
+		html += '</dl>';
+
+		if (unexpected.length) {
+			html += '<p class="description"><strong>Unexpected plugin-directory entries:</strong> ' + escapeHtml(unexpected.slice(0, 8).join(', ')) + '</p>';
+		}
+
+		if (development.length) {
+			html += '<p class="description"><strong>Development entries present locally:</strong> ' + escapeHtml(development.join(', ')) + '</p>';
+		}
+
+		if (lastReport.failure_count) {
+			html += '<p class="description"><strong>Last uninstall report:</strong> ' + number(lastReport.failure_count) + ' failure(s) recorded.</p>';
+		}
+
+		html += '</div>';
+		els.filesystemStatus.innerHTML = html;
+	}
+
 	var TIER_LABEL = {
-		target: '≤ target',
+		target: '<= target',
 		within_max: 'within max',
 		best_effort: 'best effort',
 		skipped: 'skipped',
@@ -249,19 +319,19 @@
 		} else {
 			var detail = '';
 			if (item.orig_kb && item.new_kb) {
-				detail = number(item.orig_kb) + ' KB → <b>' + number(item.new_kb) + ' KB</b>';
+				detail = number(item.orig_kb) + ' KB -> <b>' + number(item.new_kb) + ' KB</b>';
 			}
 			if (item.saved_kb > 0) {
-				detail += (detail ? ' • ' : '') + 'saved ' + formatKb(item.saved_kb);
+				detail += (detail ? ' - ' : '') + 'saved ' + formatKb(item.saved_kb);
 			}
 			if (item.width && item.height) {
-				detail += (detail ? ' • ' : '') + number(item.width) + '×' + number(item.height) + ' px';
+				detail += (detail ? ' - ' : '') + number(item.width) + 'x' + number(item.height) + ' px';
 			}
 			if (item.lossless) {
-				detail += (detail ? ' • ' : '') + 'lossless';
+				detail += (detail ? ' - ' : '') + 'lossless';
 			}
 			if (item.files) {
-				detail += (detail ? ' • ' : '') + number(item.files) + ' file' + (item.files === 1 ? '' : 's');
+				detail += (detail ? ' - ' : '') + number(item.files) + ' file' + (item.files === 1 ? '' : 's');
 			}
 			sizes = '<span class="swo-result-sizes">' + (detail || 'Optimized') + '</span>';
 		}
@@ -316,9 +386,9 @@
 		if (els.sessionSummary) {
 			var s = state.session;
 			els.sessionSummary.hidden = false;
-			els.sessionSummary.textContent = s.count + ' processed • ' +
-				s.target + ' on target • ' + s.within + ' within max • ' +
-				s.skipped + ' skipped • ' + s.error + ' errors';
+			els.sessionSummary.textContent = s.count + ' processed - ' +
+				s.target + ' on target - ' + s.within + ' within max - ' +
+				s.skipped + ' skipped - ' + s.error + ' errors';
 		}
 	}
 
@@ -326,12 +396,29 @@
 		return request('/status').then(renderStatus);
 	}
 
+	function refreshFilesystemStatus() {
+		if (!els.filesystemStatus) {
+			return Promise.resolve();
+		}
+
+		els.filesystemStatus.classList.add('is-loading');
+
+		return request('/filesystem-status')
+			.then(function (status) {
+				renderFilesystemStatus(status);
+				return status;
+			})
+			.finally(function () {
+				els.filesystemStatus.classList.remove('is-loading');
+			});
+	}
+
 	/* ---------- actions ---------- */
 
 	function scan() {
 		setBusy(true);
-		setIndeterminate(true, 'Scanning…');
-		setMessage('Scanning the Media Library…');
+		setIndeterminate(true, 'Scanning...');
+		setMessage('Scanning the Media Library...');
 
 		request('/scan', 'POST', { force: false })
 			.then(function (data) {
@@ -339,9 +426,9 @@
 				renderStatus(data);
 				var queued = Number(data.queue_count || 0);
 				if (queued > 0) {
-					setMessage('Scan complete — ' + number(queued) + ' image(s) queued. Click “Optimize Queue” to start.');
+					setMessage('Scan complete - ' + number(queued) + ' image(s) queued. Click "Optimize Queue" to start.');
 				} else {
-					setMessage('Scan complete — nothing new to optimize. Use “Rollback all” first to re-process existing images.');
+					setMessage('Scan complete - nothing new to optimize. Use "Rollback all" first to re-process existing images.');
 				}
 			})
 			.catch(function (error) {
@@ -360,7 +447,7 @@
 
 		state.processing = true;
 		setBusy(true);
-		setMessage('Optimizing queued images…');
+		setMessage('Optimizing queued images...');
 
 		function next() {
 			return request('/process', 'POST', { batch_size: 3 }).then(function (data) {
@@ -372,7 +459,7 @@
 					return;
 				}
 				if (Number(data.queue_count || 0) <= 0) {
-					setMessage('Queue complete — saved ' + formatKb(state.session.savedKb) + ' across ' + number(state.session.count) + ' image(s) this run.');
+					setMessage('Queue complete - saved ' + formatKb(state.session.savedKb) + ' across ' + number(state.session.count) + ' image(s) this run.');
 					return;
 				}
 				return next();
@@ -392,7 +479,7 @@
 
 	function setPaused(paused) {
 		setBusy(true);
-		setMessage(paused ? 'Pausing…' : 'Resuming…');
+		setMessage(paused ? 'Pausing...' : 'Resuming...');
 
 		request('/pause', 'POST', { paused: paused })
 			.then(function (data) {
@@ -417,8 +504,8 @@
 
 		state.rollingBack = true;
 		setBusy(true);
-		setIndeterminate(true, 'Rolling back…');
-		setMessage('Rolling back optimized images…');
+		setIndeterminate(true, 'Rolling back...');
+		setMessage('Rolling back optimized images...');
 
 		var failedTotal = 0;
 		var lastError = '';
@@ -472,6 +559,21 @@
 		els.refresh.addEventListener('click', function () {
 			setBusy(true);
 			refreshStatus()
+				.catch(function (error) { setMessage(error.message, true); })
+				.finally(function () { setBusy(false); });
+		});
+	}
+	if (els.filesystemRefresh) {
+		els.filesystemRefresh.addEventListener('click', function () {
+			setBusy(true);
+			refreshFilesystemStatus()
+				.then(function (status) {
+					if (status && status.ok) {
+						setMessage('Deletion readiness check passed.');
+					} else {
+						setMessage('Deletion readiness needs attention. Review the settings panel details.', true);
+					}
+				})
 				.catch(function (error) { setMessage(error.message, true); })
 				.finally(function () { setBusy(false); });
 		});

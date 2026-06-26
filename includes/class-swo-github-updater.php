@@ -4,7 +4,7 @@
  *
  * Compares the installed plugin version against the latest published GitHub
  * release and feeds WordPress's normal update machinery so updates appear and
- * install from Plugins → Installed Plugins (and via auto-updates / wp-cron).
+ * install from Plugins > Installed Plugins (and via auto-updates / wp-cron).
  *
  * To ship an update: bump the "Version" header, commit, and publish a GitHub
  * release whose tag matches the new version (e.g. v1.1.1). The repository's
@@ -158,6 +158,7 @@ if ( ! class_exists( 'SWO_GitHub_Updater' ) ) {
 				'slug'         => $this->slug,
 				'plugin'       => $this->basename,
 				'version'      => $remote_version,
+				'new_version'  => $remote_version,
 				'url'          => $this->repo_url(),
 				'package'      => $this->package_url( $release ),
 				'requires'     => $headers['RequiresWP'],
@@ -243,7 +244,7 @@ if ( ! class_exists( 'SWO_GitHub_Updater' ) ) {
 				'<div class="notice notice-%1$s is-dismissible"><p>%2$s</p></div>',
 				$has_update ? 'warning' : 'success',
 				$has_update
-					? esc_html__( 'Smart WebP Optimizer: a new version is available — use the Update link below.', 'smart-webp-optimizer' )
+					? esc_html__( 'Smart WebP Optimizer: a new version is available - use the Update link below.', 'smart-webp-optimizer' )
 					: esc_html__( 'Smart WebP Optimizer is up to date.', 'smart-webp-optimizer' )
 			);
 		}
